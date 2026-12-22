@@ -136,6 +136,42 @@ String TelegramBot::jsonEscape(const char *s) {
     return out;
 }
 
+static int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool parseHex4(const String &s, size_t pos, uint16_t &outVal) {
+    if (pos + 4 > s.length()) return false;
+    int h0 = hexDigit(s[pos]);
+    int h1 = hexDigit(s[pos + 1]);
+    int h2 = hexDigit(s[pos + 2]);
+    int h3 = hexDigit(s[pos + 3]);
+    if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return false;
+    outVal = static_cast<uint16_t>((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+    return true;
+}
+
+static void appendUtf8Cp(String &out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out += static_cast<char>(cp);
+    } else if (cp <= 0x7FF) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp <= 0xFFFF) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp <= 0x10FFFF) {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
 String TelegramBot::extractJsonString(const String &json, const char *key, size_t fromPos) {
     String pat = String("\"") + key + "\":\"";
     int idx = json.indexOf(pat, static_cast<int>(fromPos));
@@ -149,7 +185,29 @@ String TelegramBot::extractJsonString(const String &json, const char *key, size_
             if (nxt == 'n') out += '\n';
             else if (nxt == 'r') out += '\r';
             else if (nxt == 't') out += '\t';
-            else out += nxt;
+            else if (nxt == 'u') {
+                uint16_t u1 = 0;
+                if (parseHex4(json, pos, u1)) {
+                    pos += 4;
+                    if (u1 >= 0xD800 && u1 <= 0xDBFF && pos + 6 <= json.length() &&
+                        json[pos] == '\\' && json[pos + 1] == 'u') {
+                        uint16_t u2 = 0;
+                        if (parseHex4(json, pos + 2, u2) && u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                            pos += 6;
+                            uint32_t cp = 0x10000U + ((static_cast<uint32_t>(u1 - 0xD800) << 10) | (u2 - 0xDC00));
+                            appendUtf8Cp(out, cp);
+                        } else {
+                            appendUtf8Cp(out, u1);
+                        }
+                    } else {
+                        appendUtf8Cp(out, u1);
+                    }
+                } else {
+                    out += nxt;
+                }
+            } else {
+                out += nxt;
+            }
         } else if (c == '"') {
             break;
         } else {

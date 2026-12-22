@@ -88,6 +88,15 @@ bool nextUtf8CodePoint(const char *s, size_t &idx, uint32_t &cp) {
         idx += 3;
         return true;
     }
+    if ((c0 & 0xF8) == 0xF0) {
+        const uint8_t c1 = static_cast<uint8_t>(s[idx + 1]);
+        const uint8_t c2 = static_cast<uint8_t>(s[idx + 2]);
+        const uint8_t c3 = static_cast<uint8_t>(s[idx + 3]);
+        if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return false;
+        cp = ((c0 & 0x07U) << 18) | ((c1 & 0x3FU) << 12) | ((c2 & 0x3FU) << 6) | (c3 & 0x3FU);
+        idx += 4;
+        return true;
+    }
     return false;
 }
 
@@ -268,8 +277,17 @@ bool decodeUcs2Be(const uint8_t *data, size_t byteLen, char *outUtf8, size_t out
     outUtf8[0] = '\0';
     size_t pos = 0;
     for (size_t i = 0; i + 1 < byteLen; i += 2) {
-        uint32_t cp = (static_cast<uint32_t>(data[i]) << 8) | data[i + 1];
-        if (!appendUtf8(cp, outUtf8, outMax, pos)) return false;
+        uint32_t u1 = (static_cast<uint32_t>(data[i]) << 8) | data[i + 1];
+        if (u1 >= 0xD800 && u1 <= 0xDBFF && i + 3 < byteLen) {
+            uint32_t u2 = (static_cast<uint32_t>(data[i + 2]) << 8) | data[i + 3];
+            if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                i += 2;
+                uint32_t cp = 0x10000U + (((u1 - 0xD800U) << 10) | (u2 - 0xDC00U));
+                if (!appendUtf8(cp, outUtf8, outMax, pos)) return false;
+                continue;
+            }
+        }
+        if (!appendUtf8(u1, outUtf8, outMax, pos)) return false;
     }
     outUtf8[pos] = '\0';
     return true;
@@ -281,9 +299,22 @@ bool encodeUcs2Be(const char *utf8, uint8_t *outBytes, size_t outMax, size_t &ou
     size_t idx = 0;
     uint32_t cp = 0;
     while (nextUtf8CodePoint(utf8, idx, cp)) {
-        if (cp > 0xFFFF || outByteLen + 2 > outMax) return false;
-        outBytes[outByteLen++] = static_cast<uint8_t>(cp >> 8);
-        outBytes[outByteLen++] = static_cast<uint8_t>(cp & 0xFF);
+        if (cp <= 0xFFFF) {
+            if (outByteLen + 2 > outMax) return false;
+            outBytes[outByteLen++] = static_cast<uint8_t>(cp >> 8);
+            outBytes[outByteLen++] = static_cast<uint8_t>(cp & 0xFF);
+        } else if (cp <= 0x10FFFF) {
+            if (outByteLen + 4 > outMax) return false;
+            uint32_t v = cp - 0x10000U;
+            uint16_t hi = static_cast<uint16_t>(0xD800U + (v >> 10));
+            uint16_t lo = static_cast<uint16_t>(0xDC00U + (v & 0x3FFU));
+            outBytes[outByteLen++] = static_cast<uint8_t>(hi >> 8);
+            outBytes[outByteLen++] = static_cast<uint8_t>(hi & 0xFF);
+            outBytes[outByteLen++] = static_cast<uint8_t>(lo >> 8);
+            outBytes[outByteLen++] = static_cast<uint8_t>(lo & 0xFF);
+        } else {
+            return false;
+        }
     }
     return true;
 }
