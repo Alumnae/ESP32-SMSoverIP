@@ -1,0 +1,8 @@
+.pio/
+.vscode/
+secrets.h
+refs/
+*.bin
+*.elf
+*.log
+sim_dumps/

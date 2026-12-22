@@ -1,0 +1,1075 @@
+#include "web_ui.h"
+
+#include <WiFi.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "telegram_bot.h"
+
+extern TelegramBot &appTelegram();
+extern String appNowTimestamp();
+
+namespace {
+
+static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESP32-SMSoverIP · eUICC Manager</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --fg:#f1f5f9; --mut:#94a3b8; --acc:#38bdf8; --ok:#22c55e; --bad:#ef4444; --warn:#f59e0b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); padding:16px; }
+  .wrap { max-width:960px; margin:0 auto; }
+  h1 { margin:0 0 4px; font-size:20px; display:flex; align-items:center; gap:8px; }
+  .sub { color:var(--mut); font-size:13px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:10px; }
+  .kv { background:#0b1220; border:1px solid var(--border); border-radius:8px; padding:10px; }
+  .kv .k { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
+  .kv .v { font-size:13px; font-family:ui-monospace,monospace; word-break:break-all; margin-top:4px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:12px; }
+  button { background:#0284c7; color:#fff; border:none; border-radius:8px; padding:8px 12px; font-size:13px; cursor:pointer; }
+  button:hover { filter:brightness(1.1); }
+  button.sec { background:#334155; }
+  button.ok { background:#16a34a; }
+  button.bad { background:#dc2626; }
+  button.sm { padding:5px 9px; font-size:12px; }
+  table { width:100%; border-collapse:collapse; margin-top:10px; font-size:13px; }
+  th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); vertical-align:middle; }
+  th { color:var(--mut); font-size:11px; text-transform:uppercase; }
+  .mono { font-family:ui-monospace,monospace; font-size:12px; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; }
+  .badge.on { background:rgba(34,197,94,.2); color:#4ade80; }
+  .badge.off { background:rgba(148,163,184,.18); color:#cbd5e1; }
+  input[type=text] { width:100%; padding:9px 10px; border-radius:8px; border:1px solid var(--border); background:#0b1220; color:var(--fg); font-family:ui-monospace,monospace; font-size:13px; }
+  pre { background:#0b1220; border:1px solid var(--border); border-radius:8px; padding:10px; font-size:12px; overflow:auto; margin:10px 0 0; }
+  #toast { position:fixed; bottom:16px; right:16px; background:#0284c7; color:#fff; padding:10px 14px; border-radius:8px; font-size:13px; display:none; max-width:340px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+    <h1 style="margin:0">ESP32-SMSoverIP <span class="badge on">eUICC LPA</span></h1>
+    <select id="langSel" onchange="setLang(this.value)" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:#0b1220;color:var(--fg);font-size:12px">
+      <option value="it">Italiano</option>
+      <option value="en">English</option>
+      <option value="zh-Hans">简体中文</option>
+      <option value="zh-Hant">繁體中文</option>
+      <option value="fr">Français</option>
+      <option value="de">Deutsch</option>
+      <option value="ja">日本語</option>
+      <option value="es">Español</option>
+    </select>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong data-i18n="sim_status">Stato eUICC &amp; SIM attiva</strong>
+      <div style="display:flex;gap:8px">
+        <button class="sec sm" onclick="resetSim()" data-i18n="btn_reset">Reset &amp; Read USIM</button>
+        <button class="sm" onclick="refreshAll()" data-i18n="btn_refresh">Refresh</button>
+      </div>
+    </div>
+    <div class="grid" style="margin-top:12px" id="statusGrid"></div>
+  </div>
+
+  <div class="card">
+    <strong data-i18n="profiles_title">Profili installati</strong>
+    <div id="profError" style="color:#f87171;font-size:12px;margin-top:6px"></div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th data-i18n="th_profile">Profilo / Provider</th><th data-i18n="th_iccid">ICCID</th><th data-i18n="th_state">Stato</th><th data-i18n="th_actions">Azioni</th></tr></thead>
+        <tbody id="profBody"><tr><td colspan="4" style="color:#94a3b8">Caricamento...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong data-i18n="sms_title">VoWiFi / SMS over IP</strong>
+      <div style="display:flex;gap:8px">
+        <button class="ok sm" onclick="vowifiStart()" data-i18n="btn_start_vw">Start VoWiFi</button>
+        <button class="bad sm" onclick="vowifiStop()" data-i18n="btn_stop">Stop</button>
+      </div>
+    </div>
+    <div class="grid" style="margin-top:12px" id="smsGrid"></div>
+    <div class="row">
+      <input type="text" id="epdgOverride" data-i18n-ph="ph_epdg" placeholder="ePDG FQDN override (opzionale)">
+    </div>
+    <div class="row">
+      <input type="text" id="smsTo" placeholder="+393xxxxxxxxx" style="max-width:210px">
+      <input type="text" id="smsText" data-i18n-ph="ph_sms_text" placeholder="Testo SMS (GSM-7 / UCS-2)" style="flex:1;min-width:180px">
+      <button onclick="sendSms()" data-i18n="btn_send_sms">Send / Encode SMS</button>
+    </div>
+    <pre id="smsOut" style="display:none"></pre>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap">
+      <strong style="font-size:13px" data-i18n="sms_archive">Archivio SMS (LittleFS)</strong>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <a href="/api/sms/export?fmt=csv" style="text-decoration:none"><button class="sec sm" type="button" data-i18n="btn_csv">CSV</button></a>
+        <a href="/api/sms/export?fmt=xls" style="text-decoration:none"><button class="sec sm" type="button" data-i18n="btn_excel">Excel</button></a>
+        <button class="bad sm" onclick="clearSms()" data-i18n="btn_clear">Svuota tutto</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto;margin-top:6px">
+      <table>
+        <thead><tr><th data-i18n="th_type">Tipo</th><th data-i18n="th_contact">Contatto</th><th data-i18n="th_time">Ora</th><th data-i18n="th_message">Messaggio</th><th data-i18n="th_delete">Elimina</th></tr></thead>
+        <tbody id="smsBody"><tr><td colspan="5" style="color:#94a3b8">Nessun SMS salvato.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong data-i18n="calls_title">Chiamate VoWiFi (auto-risposta 5s / dialer auto-BYE)</strong>
+      <span class="badge off" id="callStateBadge">IDLE</span>
+    </div>
+    <div class="row">
+      <input type="text" id="callTo" placeholder="+393xxxxxxxxx" style="max-width:240px">
+      <button class="ok" onclick="dialCall()" data-i18n="btn_dial">Chiama (auto-BYE)</button>
+      <button class="bad" onclick="hangupCall()" data-i18n="btn_hangup">Riaggancia</button>
+      <button class="sec sm" onclick="loadCalls()" data-i18n="btn_refresh">Aggiorna</button>
+    </div>
+    <div style="overflow-x:auto;margin-top:8px">
+      <table>
+        <thead><tr><th data-i18n="th_type">Tipo</th><th data-i18n="th_number">Numero</th><th data-i18n="th_state">Stato</th><th data-i18n="th_time">Ora</th></tr></thead>
+        <tbody id="callBody"><tr><td colspan="4" style="color:#94a3b8">Nessuna chiamata registrata.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong data-i18n="tg_title">Routing Bot Telegram (API / QR)</strong>
+      <span class="badge off" id="tgBadge">OFF</span>
+    </div>
+    <div class="row">
+      <input type="text" id="tgToken" placeholder="Bot Token (123456:ABC...)" style="flex:2;min-width:220px">
+      <input type="text" id="tgChatId" placeholder="Chat ID (auto da QR)" style="flex:1;min-width:140px">
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="tgEnabled"> <span data-i18n="tg_on">Attivo</span></label>
+    </div>
+    <div class="row">
+      <button class="sm" onclick="saveTg()" data-i18n="btn_save">Salva</button>
+      <button class="ok sm" onclick="pairTg()" data-i18n="tg_pair">Abbina con QR</button>
+      <button class="sec sm" onclick="testTg()" data-i18n="tg_test">Test</button>
+    </div>
+    <div id="tgPairBox" style="display:none;margin-top:10px;background:#0b1220;border:1px solid var(--border);border-radius:8px;padding:10px;align-items:center;gap:12px;flex-wrap:wrap">
+      <img id="tgQrImg" alt="QR" style="width:150px;height:150px;border-radius:6px;background:#fff;padding:4px">
+      <div style="font-size:12px">
+        <div id="tgPairCode" class="mono"></div>
+        <a id="tgPairLink" href="#" target="_blank" style="color:#38bdf8;word-break:break-all"></a>
+      </div>
+    </div>
+    <div id="tgErr" style="color:#f87171;font-size:12px;margin-top:6px"></div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong data-i18n="carriers_title">Profili operatore (LittleFS, nessun reflash)</strong>
+      <button class="sec sm" onclick="loadCarriers()">Ricarica</button>
+    </div>
+    <div class="row">
+      <input type="text" id="cpMcc" placeholder="MCC" style="max-width:70px">
+      <input type="text" id="cpMnc" placeholder="MNC" style="max-width:70px">
+      <input type="text" id="cpName" placeholder="Nome" style="max-width:130px">
+      <input type="text" id="cpApn" placeholder="APN (ims)" value="ims" style="max-width:100px">
+      <input type="text" id="cpPort" placeholder="500/4500" value="500" style="max-width:90px">
+      <input type="text" id="cpPcscf" placeholder="P-CSCF attr (20/16384)" value="20" style="max-width:110px">
+      <label style="font-size:12px"><input type="checkbox" id="cpCert" checked> CERTREQ</label>
+      <label style="font-size:12px"><input type="checkbox" id="cpEap" checked> EAP_ONLY</label>
+      <label style="font-size:12px"><input type="checkbox" id="cpInit" checked> INIT_CNT</label>
+      <button class="ok sm" onclick="saveCarrier()">Salva profilo</button>
+    </div>
+    <div style="overflow-x:auto;margin-top:8px">
+      <table>
+        <thead><tr><th>PLMN</th><th>Nome</th><th>APN / Porta</th><th>Flag</th><th></th></tr></thead>
+        <tbody id="carrierBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong>Console APDU (ISO 7816-3 T=0)</strong>
+    <div class="row">
+      <input type="text" id="apduIn" value="00 A4 04 00 10 A0 00 00 05 59 10 10 FF FF FF FF 89 00 00 01 00" placeholder="HEX APDU">
+      <button onclick="sendApdu()">Invia APDU</button>
+    </div>
+    <pre id="apduOut">Pronto.</pre>
+  </div>
+</div>
+<div id="toast"></div>
+<script>
+function toast(msg, bad) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.background = bad ? '#dc2626' : '#0284c7';
+  t.style.display = 'block';
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => t.style.display = 'none', 3200);
+}
+function kv(k, v) {
+  return `<div class="kv"><div class="k">${k}</div><div class="v">${v || '-'}</div></div>`;
+}
+async function loadStatus() {
+  const r = await fetch('/api/status');
+  const s = await r.json();
+  document.getElementById('statusGrid').innerHTML = [
+    kv('EID', s.eid),
+    kv('Spec SGP.22', s.specVersion),
+    kv('Active ICCID', s.iccid),
+    kv('IMSI', s.imsi),
+    kv('MCC / MNC', (s.mcc && s.mnc) ? `${s.mcc} / ${s.mnc}` : '-'),
+    kv('SMSC', s.smsc),
+    kv('ePDG FQDN', s.epdgFqdn),
+    kv('IMS Domain', s.imsDomain),
+    kv('Wi-Fi IP', s.ip),
+    kv('Free Heap', s.freeHeap + ' B'),
+    kv('ATR', s.atr),
+  ].join('');
+}
+async function loadProfiles() {
+  const r = await fetch('/api/profiles');
+  const d = await r.json();
+  document.getElementById('profError').textContent = d.error || '';
+  const body = document.getElementById('profBody');
+  if (!d.profiles || d.profiles.length === 0) {
+    body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Nessun profilo trovato.</td></tr>';
+    return;
+  }
+  body.innerHTML = d.profiles.map(p => {
+    const title = p.nickname || p.name || '(Senza nome)';
+    const sub = p.provider ? `<div style="color:#94a3b8;font-size:12px">${p.provider}</div>` : '';
+    const st = p.enabled ? '<span class="badge on">ENABLED</span>' : '<span class="badge off">DISABLED</span>';
+    const toggle = p.enabled
+      ? `<button class="sec sm" onclick="act('/api/profiles/disable',{iccid:'${p.iccid}'},'Disabilitare il profilo attivo?')">Disable</button>`
+      : `<button class="ok sm" onclick="act('/api/profiles/enable',{iccid:'${p.iccid}'},'Attivare questo profilo (con reset card)?')">Enable</button>`;
+    return `<tr>
+      <td><div><strong>${title}</strong></div>${sub}</td>
+      <td class="mono">${p.iccid}</td>
+      <td>${st}</td>
+      <td style="white-space:nowrap;display:flex;gap:6px;flex-wrap:wrap">
+        ${toggle}
+        <button class="sec sm" onclick="renameProfile('${p.iccid}','${title.replace(/'/g,"")}')">Nickname</button>
+        <button class="bad sm" onclick="act('/api/profiles/delete',{iccid:'${p.iccid}'},'ELIMINARE definitivamente ${p.iccid}?')">Delete</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+async function act(url, params, confirmMsg) {
+  if (confirmMsg && !confirm(confirmMsg)) return;
+  const r = await fetch(url, { method:'POST', body:new URLSearchParams(params) });
+  const d = await r.json();
+  toast(d.ok ? (d.message || 'OK') : (d.error || 'Errore'), !d.ok);
+  await refreshAll();
+}
+async function renameProfile(iccid, cur) {
+  const name = prompt('Nuovo nickname (max 64 caratteri):', cur);
+  if (name === null) return;
+  await act('/api/profiles/nickname', { iccid, name });
+}
+async function resetSim() {
+  const r = await fetch('/api/sim/reset', { method:'POST' });
+  const d = await r.json();
+  toast(d.ok ? 'USIM letta correttamente' : (d.error || 'Reset completato (USIM non trovata)'), !d.ok);
+  await loadStatus();
+}
+async function sendApdu() {
+  const hex = document.getElementById('apduIn').value;
+  const r = await fetch('/api/apdu', { method:'POST', body:new URLSearchParams({ hex }) });
+  const d = await r.json();
+  document.getElementById('apduOut').textContent = JSON.stringify(d, null, 2);
+}
+async function loadSms() {
+  const r = await fetch('/api/sms');
+  const d = await r.json();
+  document.getElementById('smsGrid').innerHTML = [
+    kv(t('k_swu'), d.swuState),
+    kv(t('k_epdg_fqdn'), d.epdgFqdn),
+    kv(t('k_epdg_ip'), d.epdgIp),
+    kv(t('k_inner_ip'), d.innerIp),
+    kv(t('k_pcscf'), d.pcscfIp),
+    kv(t('k_ims'), d.imsRegistered ? 'YES' : 'NO'),
+    kv(t('k_msisdn'), d.msisdn || '-'),
+    kv(t('k_txrx'), `${d.txCount} / ${d.rxCount}`),
+    kv(t('k_err'), d.lastError),
+  ].join('');
+  const body = document.getElementById('smsBody');
+  if (!d.messages || d.messages.length === 0) {
+    body.innerHTML = '<tr><td colspan="5" style="color:#94a3b8">Nessun SMS salvato.</td></tr>';
+  } else {
+    body.innerHTML = d.messages.slice().reverse().map(m => {
+      const dirBadge = m.outgoing
+        ? (m.delivered ? '<span class="badge on">TX</span>' : '<span class="badge off">TX*</span>')
+        : '<span class="badge on">RX</span>';
+      return `<tr>
+        <td>${dirBadge}</td>
+        <td class="mono">${m.peer}</td>
+        <td class="mono">${m.timestamp}</td>
+        <td>${m.text}</td>
+        <td><button class="bad sm" onclick="deleteSms(${m.id})">✕</button></td>
+      </tr>`;
+    }).join('');
+  }
+}
+async function deleteSms(id) {
+  const r = await fetch('/api/sms/delete', { method:'POST', body:new URLSearchParams({ id }) });
+  const d = await r.json();
+  toast(d.ok ? 'SMS eliminato' : (d.error || 'Errore'), !d.ok);
+  await loadSms();
+}
+async function clearSms() {
+  if (!confirm('Eliminare tutti gli SMS salvati in memoria?')) return;
+  await fetch('/api/sms/clear', { method:'POST' });
+  toast('Archivio SMS svuotato');
+  await loadSms();
+}
+async function vowifiStart() {
+  const epdg = document.getElementById('epdgOverride').value.trim();
+  const r = await fetch('/api/vowifi/start', { method:'POST', body:new URLSearchParams(epdg ? { epdg } : {}) });
+  const d = await r.json();
+  toast(d.ok ? 'IKE_SA_INIT inviato' : (d.error || 'Errore SWu'), !d.ok);
+  setTimeout(loadSms, 1200);
+}
+async function vowifiStop() {
+  await fetch('/api/vowifi/stop', { method:'POST' });
+  toast('VoWiFi fermato');
+  await loadSms();
+}
+async function sendSms() {
+  const to = document.getElementById('smsTo').value.trim();
+  const text = document.getElementById('smsText').value;
+  const r = await fetch('/api/sms/send', { method:'POST', body:new URLSearchParams({ to, text }) });
+  const d = await r.json();
+  const out = document.getElementById('smsOut');
+  out.style.display = 'block';
+  out.textContent = JSON.stringify(d, null, 2);
+  toast(d.ok ? (d.sent ? 'SMS inviato via IMS' : 'SMS salvato (codificato)') : (d.error || 'Errore'), !d.ok);
+  await loadSms();
+}
+async function loadCalls() {
+  const r = await fetch('/api/calls');
+  const d = await r.json();
+  const badge = document.getElementById('callStateBadge');
+  badge.textContent = d.state + (d.peer ? ' ' + d.peer : '');
+  badge.className = 'badge ' + (d.state === 'IDLE' ? 'off' : 'on');
+  const body = document.getElementById('callBody');
+  if (!d.calls || d.calls.length === 0) {
+    body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Nessuna chiamata registrata.</td></tr>';
+  } else {
+    body.innerHTML = d.calls.slice().reverse().map(c =>
+      `<tr><td><span class="badge ${c.outgoing?'on':'off'}">${c.outgoing?'TX':'RX'}</span></td>` +
+      `<td class="mono">${c.peer}</td><td class="mono">${c.status}</td><td class="mono">${c.timestamp}</td></tr>`
+    ).join('');
+  }
+}
+async function dialCall() {
+  const to = document.getElementById('callTo').value.trim();
+  const r = await fetch('/api/calls/dial', { method:'POST', body:new URLSearchParams({ to }) });
+  const d = await r.json();
+  toast(d.ok ? 'INVITE inviato (auto-BYE su risposta)' : (d.error || 'Errore'), !d.ok);
+  await loadCalls();
+}
+async function hangupCall() {
+  await fetch('/api/calls/hangup', { method:'POST' });
+  toast('Chiamata terminata');
+  await loadCalls();
+}
+async function loadCarriers() {
+  const r = await fetch('/api/carriers');
+  const d = await r.json();
+  document.getElementById('carrierBody').innerHTML = (d.profiles || []).map(c =>
+    `<tr>
+      <td class="mono">${c.mcc}-${c.mnc}</td>
+      <td>${c.name}</td>
+      <td class="mono">${c.apn} :${c.initPort} (P${c.pcscfAttrType})</td>
+      <td class="mono">${c.useCertReq?'C':'-'}${c.useEapOnly?'E':'-'}${c.useInitialContact?'I':'-'}</td>
+      <td><button class="bad sm" onclick="delCarrier('${c.mcc}','${c.mnc}')">✕</button></td>
+    </tr>`
+  ).join('');
+}
+async function saveCarrier() {
+  const p = new URLSearchParams({
+    mcc: document.getElementById('cpMcc').value.trim(),
+    mnc: document.getElementById('cpMnc').value.trim(),
+    name: document.getElementById('cpName').value.trim(),
+    apn: document.getElementById('cpApn').value.trim() || 'ims',
+    initPort: document.getElementById('cpPort').value.trim() || '500',
+    pcscfAttrType: document.getElementById('cpPcscf').value.trim() || '20',
+    useCertReq: document.getElementById('cpCert').checked ? '1' : '0',
+    useEapOnly: document.getElementById('cpEap').checked ? '1' : '0',
+    useInitialContact: document.getElementById('cpInit').checked ? '1' : '0',
+  });
+  const r = await fetch('/api/carriers/save', { method:'POST', body:p });
+  const d = await r.json();
+  toast(d.ok ? 'Profilo operatore salvato' : (d.error || 'Errore'), !d.ok);
+  await loadCarriers();
+}
+async function delCarrier(mcc, mnc) {
+  await fetch('/api/carriers/delete', { method:'POST', body:new URLSearchParams({ mcc, mnc }) });
+  await loadCarriers();
+}
+const I18N = {
+  it: {
+    sim_status:"Stato eUICC & SIM attiva", btn_reset:"Reset & Leggi USIM", btn_refresh:"Aggiorna", profiles_title:"Profili installati",
+    th_profile:"Profilo / Provider", th_iccid:"ICCID", th_state:"Stato", th_actions:"Azioni",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Avvia VoWiFi", btn_stop:"Ferma",
+    ph_epdg:"Override FQDN ePDG (opzionale)", ph_sms_text:"Testo SMS (GSM-7 / UCS-2)", btn_send_sms:"Invia SMS",
+    sms_archive:"Archivio SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Svuota tutto",
+    th_type:"Tipo", th_contact:"Contatto", th_time:"Ora", th_message:"Messaggio", th_delete:"Elimina", th_number:"Numero",
+    calls_title:"Chiamate VoWiFi (auto-risposta 5s / dialer auto-BYE)", btn_dial:"Chiama (auto-BYE)", btn_hangup:"Riaggancia",
+    tg_title:"Routing Bot Telegram (API / QR)", tg_on:"Attivo", tg_pair:"Abbina con QR", tg_test:"Test", btn_save:"Salva",
+    carriers_title:"Profili operatore (LittleFS)",
+    k_swu:"Stato SWu", k_epdg_fqdn:"ePDG FQDN", k_epdg_ip:"IP ePDG", k_inner_ip:"IP Interno", k_pcscf:"IP P-CSCF",
+    k_ims:"Reg. IMS", k_msisdn:"Numero SIM", k_txrx:"TX / RX", k_err:"Ultimo Errore"
+  },
+  en: {
+    sim_status:"eUICC & Active SIM Status", btn_reset:"Reset & Read USIM", btn_refresh:"Refresh", profiles_title:"Installed Profiles",
+    th_profile:"Profile / Provider", th_iccid:"ICCID", th_state:"Status", th_actions:"Actions",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Start VoWiFi", btn_stop:"Stop",
+    ph_epdg:"ePDG FQDN override (optional)", ph_sms_text:"SMS text (GSM-7 / UCS-2)", btn_send_sms:"Send SMS",
+    sms_archive:"SMS Archive (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Clear All",
+    th_type:"Type", th_contact:"Contact", th_time:"Time", th_message:"Message", th_delete:"Delete", th_number:"Number",
+    calls_title:"VoWiFi Calls (auto-answer 5s / auto-BYE dialer)", btn_dial:"Call (auto-BYE)", btn_hangup:"Hang Up",
+    tg_title:"Telegram Bot Routing (API / QR)", tg_on:"Enabled", tg_pair:"Pair via QR", tg_test:"Test", btn_save:"Save",
+    carriers_title:"Carrier Profiles (LittleFS)",
+    k_swu:"SWu State", k_epdg_fqdn:"ePDG FQDN", k_epdg_ip:"ePDG IP", k_inner_ip:"Inner IP", k_pcscf:"P-CSCF IP",
+    k_ims:"IMS Reg", k_msisdn:"SIM Number", k_txrx:"TX / RX", k_err:"Last Error"
+  },
+  "zh-Hans": {
+    sim_status:"eUICC 与当前 SIM 状态", btn_reset:"复位并读取 USIM", btn_refresh:"刷新", profiles_title:"已安装配置文件",
+    th_profile:"配置文件 / 运营商", th_iccid:"ICCID", th_state:"状态", th_actions:"操作",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"启动 VoWiFi", btn_stop:"停止",
+    ph_epdg:"ePDG FQDN 覆盖（可选）", ph_sms_text:"短信内容 (GSM-7 / UCS-2)", btn_send_sms:"发送短信",
+    sms_archive:"短信记录 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"清空",
+    th_type:"类型", th_contact:"联系人", th_time:"时间", th_message:"内容", th_delete:"删除", th_number:"号码",
+    calls_title:"VoWiFi 通话 (5秒自动接听 / 自动挂断)", btn_dial:"拨打 (自动挂断)", btn_hangup:"挂断",
+    tg_title:"Telegram 机器人路由 (API / 二维码)", tg_on:"启用", tg_pair:"二维码配对", tg_test:"测试", btn_save:"保存",
+    carriers_title:"运营商配置 (LittleFS)",
+    k_swu:"SWu 状态", k_epdg_fqdn:"ePDG 域名", k_epdg_ip:"ePDG IP", k_inner_ip:"内网 IP", k_pcscf:"P-CSCF IP",
+    k_ims:"IMS 注册", k_msisdn:"本机号码", k_txrx:"发送 / 接收", k_err:"最近错误"
+  },
+  "zh-Hant": {
+    sim_status:"eUICC 與目前 SIM 狀態", btn_reset:"重設並讀取 USIM", btn_refresh:"重新整理", profiles_title:"已安裝設定檔",
+    th_profile:"設定檔 / 電信商", th_iccid:"ICCID", th_state:"狀態", th_actions:"操作",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"啟動 VoWiFi", btn_stop:"停止",
+    ph_epdg:"ePDG FQDN 覆寫（選填）", ph_sms_text:"簡訊內容 (GSM-7 / UCS-2)", btn_send_sms:"傳送簡訊",
+    sms_archive:"簡訊紀錄 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"清空",
+    th_type:"類型", th_contact:"聯絡人", th_time:"時間", th_message:"內容", th_delete:"刪除", th_number:"號碼",
+    calls_title:"VoWiFi 通話 (5秒自動接聽 / 自動掛斷)", btn_dial:"撥打 (自動掛斷)", btn_hangup:"掛斷",
+    tg_title:"Telegram 機器人路由 (API / QR)", tg_on:"啟用", tg_pair:"QR 配對", tg_test:"測試", btn_save:"儲存",
+    carriers_title:"電信商設定 (LittleFS)",
+    k_swu:"SWu 狀態", k_epdg_fqdn:"ePDG 網域", k_epdg_ip:"ePDG IP", k_inner_ip:"內網 IP", k_pcscf:"P-CSCF IP",
+    k_ims:"IMS 註冊", k_msisdn:"門號", k_txrx:"傳送 / 接收", k_err:"最近錯誤"
+  },
+  fr: {
+    sim_status:"État eUICC & SIM active", btn_reset:"Réinit. USIM", btn_refresh:"Actualiser", profiles_title:"Profils installés",
+    th_profile:"Profil / Opérateur", th_iccid:"ICCID", th_state:"État", th_actions:"Actions",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Démarrer VoWiFi", btn_stop:"Arrêter",
+    ph_epdg:"FQDN ePDG personnalisé (optionnel)", ph_sms_text:"Texte SMS (GSM-7 / UCS-2)", btn_send_sms:"Envoyer SMS",
+    sms_archive:"Archive SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Tout effacer",
+    th_type:"Type", th_contact:"Contact", th_time:"Heure", th_message:"Message", th_delete:"Supprimer", th_number:"Numéro",
+    calls_title:"Appels VoWiFi (rép. auto 5s / raccroché auto)", btn_dial:"Appeler (auto-BYE)", btn_hangup:"Raccrocher",
+    tg_title:"Routage Bot Telegram (API / QR)", tg_on:"Actif", tg_pair:"Associer QR", tg_test:"Test", btn_save:"Enregistrer",
+    carriers_title:"Profils opérateur (LittleFS)",
+    k_swu:"État SWu", k_epdg_fqdn:"FQDN ePDG", k_epdg_ip:"IP ePDG", k_inner_ip:"IP Interne", k_pcscf:"IP P-CSCF",
+    k_ims:"Enreg. IMS", k_msisdn:"Numéro SIM", k_txrx:"TX / RX", k_err:"Dernière erreur"
+  },
+  de: {
+    sim_status:"eUICC & aktive SIM", btn_reset:"USIM zurücksetzen", btn_refresh:"Aktualisieren", profiles_title:"Installierte Profile",
+    th_profile:"Profil / Anbieter", th_iccid:"ICCID", th_state:"Status", th_actions:"Aktionen",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"VoWiFi starten", btn_stop:"Stoppen",
+    ph_epdg:"ePDG-FQDN überschreiben (optional)", ph_sms_text:"SMS-Text (GSM-7 / UCS-2)", btn_send_sms:"SMS senden",
+    sms_archive:"SMS-Archiv (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Alle löschen",
+    th_type:"Typ", th_contact:"Kontakt", th_time:"Zeit", th_message:"Nachricht", th_delete:"Löschen", th_number:"Nummer",
+    calls_title:"VoWiFi-Anrufe (Auto-Antwort 5s / Auto-BYE)", btn_dial:"Anrufen (Auto-BYE)", btn_hangup:"Auflegen",
+    tg_title:"Telegram-Bot-Routing (API / QR)", tg_on:"Aktiv", tg_pair:"Per QR koppeln", tg_test:"Test", btn_save:"Speichern",
+    carriers_title:"Netzbetreiberprofile (LittleFS)",
+    k_swu:"SWu-Status", k_epdg_fqdn:"ePDG-FQDN", k_epdg_ip:"ePDG-IP", k_inner_ip:"Interne IP", k_pcscf:"P-CSCF-IP",
+    k_ims:"IMS-Reg.", k_msisdn:"SIM-Nummer", k_txrx:"TX / RX", k_err:"Letzter Fehler"
+  },
+  ja: {
+    sim_status:"eUICC・SIM 状態", btn_reset:"USIM リセット", btn_refresh:"更新", profiles_title:"プロファイル一覧",
+    th_profile:"プロファイル / キャリア", th_iccid:"ICCID", th_state:"状態", th_actions:"操作",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"VoWiFi 開始", btn_stop:"停止",
+    ph_epdg:"ePDG FQDN 指定（任意）", ph_sms_text:"SMS 本文 (GSM-7 / UCS-2)", btn_send_sms:"SMS 送信",
+    sms_archive:"SMS 保存履歴 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"全削除",
+    th_type:"種別", th_contact:"宛先", th_time:"時刻", th_message:"本文", th_delete:"削除", th_number:"番号",
+    calls_title:"VoWiFi 通話 (5秒自動応答 / 自動切断)", btn_dial:"発信 (自動切断)", btn_hangup:"切断",
+    tg_title:"Telegram Bot ルーティング (API / QR)", tg_on:"有効", tg_pair:"QR ペアリング", tg_test:"テスト", btn_save:"保存",
+    carriers_title:"キャリア設定 (LittleFS)",
+    k_swu:"SWu 状態", k_epdg_fqdn:"ePDG FQDN", k_epdg_ip:"ePDG IP", k_inner_ip:"内部 IP", k_pcscf:"P-CSCF IP",
+    k_ims:"IMS 登録", k_msisdn:"SIM 番号", k_txrx:"送信 / 受信", k_err:"最新エラー"
+  },
+  es: {
+    sim_status:"Estado eUICC y SIM activa", btn_reset:"Reiniciar USIM", btn_refresh:"Actualizar", profiles_title:"Perfiles instalados",
+    th_profile:"Perfil / Operador", th_iccid:"ICCID", th_state:"Estado", th_actions:"Acciones",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Iniciar VoWiFi", btn_stop:"Detener",
+    ph_epdg:"FQDN ePDG personalizado (opcional)", ph_sms_text:"Texto SMS (GSM-7 / UCS-2)", btn_send_sms:"Enviar SMS",
+    sms_archive:"Archivo SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Borrar todo",
+    th_type:"Tipo", th_contact:"Contacto", th_time:"Hora", th_message:"Mensaje", th_delete:"Eliminar", th_number:"Número",
+    calls_title:"Llamadas VoWiFi (resp. auto 5s / colgar auto)", btn_dial:"Llamar (auto-BYE)", btn_hangup:"Colgar",
+    tg_title:"Enrutamiento Bot Telegram (API / QR)", tg_on:"Activo", tg_pair:"Vincular QR", tg_test:"Test", btn_save:"Guardar",
+    carriers_title:"Perfiles de operador (LittleFS)",
+    k_swu:"Estado SWu", k_epdg_fqdn:"FQDN ePDG", k_epdg_ip:"IP ePDG", k_inner_ip:"IP Interna", k_pcscf:"IP P-CSCF",
+    k_ims:"Reg. IMS", k_msisdn:"Número SIM", k_txrx:"TX / RX", k_err:"Último error"
+  }
+};
+function t(k) {
+  const lang = localStorage.getItem('lang') || 'it';
+  return (I18N[lang] && I18N[lang][k]) || (I18N.en && I18N.en[k]) || k;
+}
+function setLang(lang) {
+  if (!I18N[lang]) lang = 'it';
+  localStorage.setItem('lang', lang);
+  document.getElementById('langSel').value = lang;
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const k = el.getAttribute('data-i18n');
+    if (I18N[lang][k]) el.textContent = I18N[lang][k];
+  });
+  document.querySelectorAll('[data-i18n-ph]').forEach(el => {
+    const k = el.getAttribute('data-i18n-ph');
+    if (I18N[lang][k]) el.placeholder = I18N[lang][k];
+  });
+  if (typeof loadSms === 'function') loadSms();
+}
+async function loadTg() {
+  const r = await fetch('/api/telegram');
+  const d = await r.json();
+  document.getElementById('tgEnabled').checked = !!d.enabled;
+  document.getElementById('tgChatId').value = d.chatId || '';
+  const b = document.getElementById('tgBadge');
+  b.textContent = d.enabled ? (d.chatId ? 'PAIRED' : 'WAIT QR') : 'OFF';
+  b.className = 'badge ' + (d.enabled && d.chatId ? 'on' : 'off');
+  document.getElementById('tgErr').textContent = d.lastError || '';
+  if (d.pairUrl) showTgQr(d.pairUrl, d.pairCode);
+}
+function showTgQr(url, code) {
+  const box = document.getElementById('tgPairBox');
+  box.style.display = 'flex';
+  document.getElementById('tgQrImg').src = 'https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=' + encodeURIComponent(url);
+  document.getElementById('tgPairCode').textContent = 'Code: /start ' + (code || '');
+  const a = document.getElementById('tgPairLink');
+  a.href = url; a.textContent = url;
+}
+async function saveTg() {
+  const r = await fetch('/api/telegram/save', { method:'POST', body:new URLSearchParams({
+    enabled: document.getElementById('tgEnabled').checked ? '1' : '0',
+    botToken: document.getElementById('tgToken').value.trim(),
+    chatId: document.getElementById('tgChatId').value.trim()
+  })});
+  const d = await r.json();
+  toast(d.ok ? 'Telegram salvato' : (d.error || 'Errore'), !d.ok);
+  document.getElementById('tgToken').value = '';
+  await loadTg();
+}
+async function pairTg() {
+  const r = await fetch('/api/telegram/pair', { method:'POST' });
+  const d = await r.json();
+  if (d.ok && d.pairUrl) { showTgQr(d.pairUrl, d.pairCode); toast('Scansiona QR con Telegram'); }
+  else toast(d.error || 'Errore pairing', true);
+  await loadTg();
+}
+async function testTg() {
+  const r = await fetch('/api/telegram/test', { method:'POST' });
+  const d = await r.json();
+  toast(d.ok ? 'Messaggio Telegram inviato' : (d.error || 'Errore'), !d.ok);
+  await loadTg();
+}
+async function refreshAll() {
+  await loadStatus();
+  await loadProfiles();
+  await loadSms();
+  await loadCalls();
+  await loadCarriers();
+  await loadTg();
+}
+setLang(localStorage.getItem('lang') || 'it');
+refreshAll();
+setInterval(() => { loadSms(); loadCalls(); }, 3000);
+</script>
+</body>
+</html>)HTML";
+
+int hexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+} // namespace
+
+WebUiServer::WebUiServer(SimIso7816 &sim, EuiccLpa &lpa, SimIdentity &id, EuiccInfo &euicc,
+                         SwuIkeClient &swu, ImsSipClient &ims, SmsStore &smsStore,
+                         CarrierProfileManager &carriers)
+    : _sim(sim), _lpa(lpa), _id(id), _euicc(euicc),
+      _swu(swu), _ims(ims), _smsStore(smsStore), _carriers(carriers) {}
+
+String WebUiServer::jsonEscape(const char *s) {
+    if (!s) return "";
+    String out;
+    out.reserve(strlen(s) + 8);
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        char c = s[i];
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (static_cast<uint8_t>(c) >= 0x20) {
+            out += c;
+        }
+    }
+    return out;
+}
+
+size_t WebUiServer::parseHex(const String &s, uint8_t *out, size_t maxLen) {
+    size_t n = 0;
+    size_t i = 0;
+    while (i < s.length() && n < maxLen) {
+        while (i < s.length() && (s[i] == ' ' || s[i] == '\t' || s[i] == ':' || s[i] == '-')) i++;
+        if (i + 1 >= s.length()) break;
+        int hi = hexNibble(s[i++]);
+        int lo = hexNibble(s[i++]);
+        if (hi < 0 || lo < 0) break;
+        out[n++] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return n;
+}
+
+extern bool appDialCall(const char *to);
+extern bool appHangupCall();
+extern String appGetCallsJson();
+
+void WebUiServer::begin(uint16_t port) {
+    _server.on("/", HTTP_GET, [this]() { handleRoot(); });
+    _server.on("/api/status", HTTP_GET, [this]() { handleApiStatus(); });
+    _server.on("/api/profiles", HTTP_GET, [this]() { handleApiProfiles(); });
+    _server.on("/api/profiles/enable", HTTP_POST, [this]() { handleApiEnable(); });
+    _server.on("/api/profiles/disable", HTTP_POST, [this]() { handleApiDisable(); });
+    _server.on("/api/profiles/nickname", HTTP_POST, [this]() { handleApiNickname(); });
+    _server.on("/api/profiles/delete", HTTP_POST, [this]() { handleApiDelete(); });
+    _server.on("/api/sim/reset", HTTP_POST, [this]() { handleApiReset(); });
+    _server.on("/api/apdu", HTTP_POST, [this]() { handleApiApdu(); });
+    _server.on("/api/sms", HTTP_GET, [this]() { handleApiSms(); });
+    _server.on("/api/vowifi/start", HTTP_POST, [this]() { handleApiVowifiStart(); });
+    _server.on("/api/vowifi/stop", HTTP_POST, [this]() { handleApiVowifiStop(); });
+    _server.on("/api/sms/send", HTTP_POST, [this]() { handleApiSmsSend(); });
+    _server.on("/api/sms/delete", HTTP_POST, [this]() { handleApiSmsDelete(); });
+    _server.on("/api/sms/clear", HTTP_POST, [this]() { handleApiSmsClear(); });
+    _server.on("/api/sms/export", HTTP_GET, [this]() {
+        String fmt = _server.arg("fmt");
+        fmt.toLowerCase();
+        if (fmt == "xls" || fmt == "excel") {
+            String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+                         "<?mso-application progid=\"Excel.Sheet\"?>\r\n"
+                         "<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" "
+                         "xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\r\n"
+                         "<Worksheet ss:Name=\"SMS\"><Table>\r\n"
+                         "<Row><Cell><Data ss:Type=\"String\">ID</Data></Cell>"
+                         "<Cell><Data ss:Type=\"String\">Direction</Data></Cell>"
+                         "<Cell><Data ss:Type=\"String\">Delivered</Data></Cell>"
+                         "<Cell><Data ss:Type=\"String\">Peer</Data></Cell>"
+                         "<Cell><Data ss:Type=\"String\">Timestamp</Data></Cell>"
+                         "<Cell><Data ss:Type=\"String\">Text</Data></Cell></Row>\r\n";
+            for (size_t i = 0; i < _smsStore.count(); ++i) {
+                const auto &m = _smsStore.at(i);
+                String t = String(m.text);
+                t.replace("&", "&amp;"); t.replace("<", "&lt;"); t.replace(">", "&gt;");
+                String p = String(m.peer);
+                p.replace("&", "&amp;"); p.replace("<", "&lt;"); p.replace(">", "&gt;");
+                xml += "<Row><Cell><Data ss:Type=\"Number\">" + String(m.id) + "</Data></Cell>"
+                       "<Cell><Data ss:Type=\"String\">" + (m.outgoing ? "TX" : "RX") + "</Data></Cell>"
+                       "<Cell><Data ss:Type=\"String\">" + (m.delivered ? "yes" : "no") + "</Data></Cell>"
+                       "<Cell><Data ss:Type=\"String\">" + p + "</Data></Cell>"
+                       "<Cell><Data ss:Type=\"String\">" + String(m.timestamp) + "</Data></Cell>"
+                       "<Cell><Data ss:Type=\"String\">" + t + "</Data></Cell></Row>\r\n";
+            }
+            xml += "</Table></Worksheet></Workbook>\r\n";
+            _server.sendHeader("Content-Disposition", "attachment; filename=\"sms_export.xls\"");
+            _server.send(200, "application/vnd.ms-excel; charset=utf-8", xml);
+        } else {
+            String csv = "\xEF\xBB\xBFid,direction,delivered,peer,timestamp,text\r\n";
+            for (size_t i = 0; i < _smsStore.count(); ++i) {
+                const auto &m = _smsStore.at(i);
+                String t = String(m.text);
+                t.replace("\"", "\"\"");
+                csv += String(m.id) + "," + (m.outgoing ? "TX" : "RX") + "," +
+                       (m.delivered ? "yes" : "no") + ",\"" + String(m.peer) + "\",\"" +
+                       String(m.timestamp) + "\",\"" + t + "\"\r\n";
+            }
+            _server.sendHeader("Content-Disposition", "attachment; filename=\"sms_export.csv\"");
+            _server.send(200, "text/csv; charset=utf-8", csv);
+        }
+    });
+    _server.on("/api/telegram", HTTP_GET, [this]() {
+        _server.send(200, "application/json", appTelegram().statusJson());
+    });
+    _server.on("/api/telegram/save", HTTP_POST, [this]() {
+        bool en = (_server.arg("enabled") == "1" || _server.arg("enabled") == "true");
+        bool ok = appTelegram().saveConfig(en, _server.arg("botToken").c_str(), _server.arg("chatId").c_str());
+        _server.send(ok ? 200 : 500, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Save failed\"}");
+    });
+    _server.on("/api/telegram/pair", HTTP_POST, [this]() {
+        String url, err;
+        bool ok = appTelegram().startPairing(url, err);
+        String json = String("{\"ok\":") + (ok ? "true" : "false") +
+                      ",\"pairCode\":\"" + jsonEscape(appTelegram().pairCode()) + "\"" +
+                      ",\"pairUrl\":\"" + jsonEscape(url.c_str()) + "\"" +
+                      ",\"error\":\"" + jsonEscape(err.c_str()) + "\"}";
+        _server.send(ok ? 200 : 400, "application/json", json);
+    });
+    _server.on("/api/telegram/test", HTTP_POST, [this]() {
+        String err;
+        bool ok = appTelegram().sendTestMessage(err);
+        String json = String("{\"ok\":") + (ok ? "true" : "false") +
+                      ",\"error\":\"" + jsonEscape(err.c_str()) + "\"}";
+        _server.send(ok ? 200 : 400, "application/json", json);
+    });
+    _server.on("/api/carriers", HTTP_GET, [this]() { handleApiCarriers(); });
+    _server.on("/api/carriers/save", HTTP_POST, [this]() { handleApiCarriersSave(); });
+    _server.on("/api/carriers/delete", HTTP_POST, [this]() { handleApiCarriersDelete(); });
+    _server.on("/api/calls", HTTP_GET, [this]() {
+        _server.send(200, "application/json", appGetCallsJson());
+    });
+    _server.on("/api/calls/dial", HTTP_POST, [this]() {
+        String to = _server.arg("to");
+        to.trim();
+        if (to.length() == 0) {
+            _server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing number\"}");
+            return;
+        }
+        bool ok = appDialCall(to.c_str());
+        _server.send(ok ? 200 : 409, "application/json",
+                     ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"IMS not registered or tunnel down\"}");
+    });
+    _server.on("/api/calls/hangup", HTTP_POST, [this]() {
+        bool ok = appHangupCall();
+        _server.send(200, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":true,\"note\":\"No active call\"}");
+    });
+    _server.begin(port);
+    Serial.printf("[WEB] HTTP server started on port %u\n", port);
+}
+
+void WebUiServer::handleClient() {
+    _server.handleClient();
+}
+
+void WebUiServer::handleRoot() {
+    _server.send_P(200, "text/html; charset=utf-8", kIndexHtml);
+}
+
+void WebUiServer::handleApiStatus() {
+    String atrHex;
+    for (size_t i = 0; i < _id.atrLen; ++i) {
+        char tmp[4];
+        snprintf(tmp, sizeof(tmp), "%02X%s", _id.atr[i], (i + 1 < _id.atrLen) ? " " : "");
+        atrHex += tmp;
+    }
+
+    String ipStr = (WiFi.status() == WL_CONNECTED)
+                       ? WiFi.localIP().toString()
+                       : WiFi.softAPIP().toString();
+
+    String json = "{";
+    json += "\"eid\":\"" + jsonEscape(_euicc.eid) + "\",";
+    json += "\"specVersion\":\"" + jsonEscape(_euicc.specVersion) + "\",";
+    json += "\"atr\":\"" + atrHex + "\",";
+    json += "\"iccid\":\"" + jsonEscape(_id.iccid) + "\",";
+    json += "\"imsi\":\"" + jsonEscape(_id.imsi) + "\",";
+    json += "\"mcc\":\"" + jsonEscape(_id.mcc) + "\",";
+    json += "\"mnc\":\"" + jsonEscape(_id.mnc) + "\",";
+    json += "\"smsc\":\"" + jsonEscape(_id.smsc) + "\",";
+    json += "\"epdgFqdn\":\"" + jsonEscape(_id.epdgFqdn) + "\",";
+    json += "\"imsDomain\":\"" + jsonEscape(_id.imsDomain) + "\",";
+    json += "\"ip\":\"" + ipStr + "\",";
+    json += "\"freeHeap\":" + String(ESP.getFreeHeap());
+    json += "}";
+    _server.send(200, "application/json", json);
+}
+
+void WebUiServer::handleApiProfiles() {
+    _lpa.refresh(_euicc);
+
+    String json = "{\"ok\":";
+    json += _euicc.isdROk ? "true" : "false";
+    json += ",\"eid\":\"" + jsonEscape(_euicc.eid) + "\"";
+    json += ",\"specVersion\":\"" + jsonEscape(_euicc.specVersion) + "\"";
+    json += ",\"error\":\"" + jsonEscape(_euicc.lastError) + "\"";
+    json += ",\"profiles\":[";
+    for (size_t i = 0; i < _euicc.profileCount; ++i) {
+        const EuiccProfile &p = _euicc.profiles[i];
+        if (i > 0) json += ",";
+        json += "{";
+        json += "\"iccid\":\"" + jsonEscape(p.iccid) + "\",";
+        json += "\"aid\":\"" + jsonEscape(p.isdpAid) + "\",";
+        json += "\"enabled\":" + String(p.enabled ? "true" : "false") + ",";
+        json += "\"class\":" + String(p.profileClass) + ",";
+        json += "\"nickname\":\"" + jsonEscape(p.nickname) + "\",";
+        json += "\"provider\":\"" + jsonEscape(p.provider) + "\",";
+        json += "\"name\":\"" + jsonEscape(p.name) + "\"";
+        json += "}";
+    }
+    json += "]}";
+    _server.send(200, "application/json", json);
+}
+
+void WebUiServer::handleApiEnable() {
+    String iccid = _server.arg("iccid");
+    uint8_t rc = 0xFF;
+    char err[96] = {0};
+    bool ok = _lpa.enableProfile(iccid.c_str(), rc, err, sizeof(err));
+    if (ok) {
+        // Cold reset card so the newly enabled profile takes effect.
+        _sim.loadIdentity(_id);
+    }
+    String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"resultCode\":" + String(rc) +
+                  ",\"message\":\"Profile enabled & card reset\"" +
+                  ",\"error\":\"" + jsonEscape(err) + "\"}";
+    _server.send(ok ? 200 : 400, "application/json", json);
+}
+
+void WebUiServer::handleApiDisable() {
+    String iccid = _server.arg("iccid");
+    uint8_t rc = 0xFF;
+    char err[96] = {0};
+    bool ok = _lpa.disableProfile(iccid.c_str(), rc, err, sizeof(err));
+    if (ok) {
+        _sim.resetAndReadAtr(_id);
+        _sim.readIccid(_id);
+    }
+    String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"resultCode\":" + String(rc) +
+                  ",\"message\":\"Profile disabled\"" +
+                  ",\"error\":\"" + jsonEscape(err) + "\"}";
+    _server.send(ok ? 200 : 400, "application/json", json);
+}
+
+void WebUiServer::handleApiNickname() {
+    String iccid = _server.arg("iccid");
+    String name = _server.arg("name");
+    uint8_t rc = 0xFF;
+    char err[96] = {0};
+    bool ok = _lpa.setNickname(iccid.c_str(), name.c_str(), rc, err, sizeof(err));
+    String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"resultCode\":" + String(rc) +
+                  ",\"message\":\"Nickname updated\"" +
+                  ",\"error\":\"" + jsonEscape(err) + "\"}";
+    _server.send(ok ? 200 : 400, "application/json", json);
+}
+
+void WebUiServer::handleApiDelete() {
+    String iccid = _server.arg("iccid");
+    uint8_t rc = 0xFF;
+    char err[96] = {0};
+    bool ok = _lpa.deleteProfile(iccid.c_str(), rc, err, sizeof(err));
+    String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"resultCode\":" + String(rc) +
+                  ",\"message\":\"Profile deleted\"" +
+                  ",\"error\":\"" + jsonEscape(err) + "\"}";
+    _server.send(ok ? 200 : 400, "application/json", json);
+}
+
+void WebUiServer::handleApiReset() {
+    bool ok = _sim.loadIdentity(_id);
+    String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"iccid\":\"" + jsonEscape(_id.iccid) + "\"" +
+                  ",\"imsi\":\"" + jsonEscape(_id.imsi) + "\"" +
+                  ",\"error\":\"" + String(ok ? "" : "ATR ok or failed, USIM not readable") + "\"}";
+    _server.send(200, "application/json", json);
+}
+
+void WebUiServer::handleApiApdu() {
+    String hex = _server.arg("hex");
+    uint8_t cmd[240];
+    size_t cmdLen = parseHex(hex, cmd, sizeof(cmd));
+    if (cmdLen < 4) {
+        _server.send(400, "application/json", "{\"ok\":false,\"error\":\"Need at least 4 hex bytes\"}");
+        return;
+    }
+
+    uint8_t resp[512];
+    size_t respLen = 0;
+    uint16_t sw = 0;
+    bool ok = _sim.transceiveApdu(cmd, cmdLen, resp, sizeof(resp), respLen, sw);
+
+    String dataHex;
+    for (size_t i = 0; i < respLen; ++i) {
+        char tmp[4];
+        snprintf(tmp, sizeof(tmp), "%02X%s", resp[i], (i + 1 < respLen) ? " " : "");
+        dataHex += tmp;
+    }
+    char swHex[8];
+    snprintf(swHex, sizeof(swHex), "%04X", sw);
+
+    String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"sw\":\"" + String(swHex) + "\"" +
+                  ",\"len\":" + String(respLen) +
+                  ",\"data\":\"" + dataHex + "\"}";
+    _server.send(200, "application/json", json);
+}
+
+void WebUiServer::handleApiSms() {
+    String json = "{";
+    json += "\"swuState\":\"" + String(_swu.stateName()) + "\",";
+    json += "\"epdgFqdn\":\"" + jsonEscape(_swu.epdgFqdn()[0] ? _swu.epdgFqdn() : _id.epdgFqdn) + "\",";
+    json += "\"epdgIp\":\"" + _swu.epdgIp().toString() + "\",";
+    json += "\"innerIp\":\"" + _swu.innerIp().toString() + "\",";
+    json += "\"pcscfIp\":\"" + _swu.pcscfIp().toString() + "\",";
+    json += "\"imsRegistered\":" + String(_ims.isRegistered() ? "true" : "false") + ",";
+    json += "\"msisdn\":\"" + jsonEscape(_ims.msisdn()) + "\",";
+    json += "\"txCount\":" + String(_swu.txCount()) + ",";
+    json += "\"rxCount\":" + String(_swu.rxCount()) + ",";
+    json += "\"storageMounted\":" + String(_smsStore.isMounted() ? "true" : "false") + ",";
+    json += "\"storedCount\":" + String(_smsStore.count()) + ",";
+    json += "\"diagInfo\":\"" + jsonEscape(_swu.diagInfo()) + "\",";
+    json += "\"lastError\":\"" + jsonEscape(_swu.lastError()) + "\",";
+    json += "\"messages\":[";
+    for (size_t i = 0; i < _smsStore.count(); ++i) {
+        const SmsRecord &r = _smsStore.at(i);
+        if (i > 0) json += ",";
+        json += "{\"id\":" + String(r.id) +
+                ",\"outgoing\":" + String(r.outgoing ? "true" : "false") +
+                ",\"delivered\":" + String(r.delivered ? "true" : "false") +
+                ",\"peer\":\"" + jsonEscape(r.peer) +
+                "\",\"timestamp\":\"" + jsonEscape(r.timestamp) +
+                "\",\"text\":\"" + jsonEscape(r.text) + "\"}";
+    }
+    json += "]}";
+    _server.send(200, "application/json", json);
+}
+
+void WebUiServer::handleApiVowifiStart() {
+    String epdg = _server.arg("epdg");
+    uint16_t port = static_cast<uint16_t>(_server.arg("port").toInt());
+    CarrierProfile prof = _carriers.resolve(_id.mcc, _id.mnc);
+    if (port != 4500 && port != 500) port = prof.initPort;
+    bool ok = _swu.start(_id, epdg.length() > 0 ? epdg.c_str() : nullptr, port, &prof);
+    String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"state\":\"" + String(_swu.stateName()) + "\"" +
+                  ",\"profile\":\"" + jsonEscape(prof.name) + "\"" +
+                  ",\"epdgIp\":\"" + _swu.epdgIp().toString() + "\"" +
+                  ",\"error\":\"" + jsonEscape(_swu.lastError()) + "\"}";
+    _server.send(ok ? 200 : 400, "application/json", json);
+}
+
+void WebUiServer::handleApiVowifiStop() {
+    _swu.stop();
+    _server.send(200, "application/json", "{\"ok\":true,\"state\":\"IDLE\"}");
+}
+
+void WebUiServer::handleApiSmsSend() {
+    String to = _server.arg("to");
+    String text = _server.arg("text");
+    String smscArg = _server.arg("smsc");
+    smscArg.trim();
+    if (smscArg.length() > 0) {
+        snprintf(_id.smsc, sizeof(_id.smsc), "%s", smscArg.c_str());
+    }
+    if (to.length() == 0 || text.length() == 0) {
+        _server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing to or text\"}");
+        return;
+    }
+
+    uint8_t rpdu[240];
+    size_t rpLen = 0;
+    bool ok = SmsTpdu::encodeRpDataMo(_rpMsgRef++, _tpMsgRef++,
+                                      _id.smsc, to.c_str(), text.c_str(),
+                                      rpdu, sizeof(rpdu), rpLen);
+    if (!ok) {
+        _server.send(400, "application/json", "{\"ok\":false,\"error\":\"RP-DATA encode failed\"}");
+        return;
+    }
+
+    String rpHex;
+    for (size_t i = 0; i < rpLen; ++i) {
+        char tmp[4];
+        snprintf(tmp, sizeof(tmp), "%02X%s", rpdu[i], (i + 1 < rpLen) ? " " : "");
+        rpHex += tmp;
+    }
+
+    bool sentOverIms = false;
+    if (_ims.isRegistered() && _swu.state() == SwuState::TUNNEL_UP) {
+        static uint8_t sipMsg[1024];
+        String innerStr = _swu.innerIp().toString();
+        size_t sipLen = _ims.buildSmsMessage(_id, innerStr.c_str(), rpdu, rpLen, sipMsg, sizeof(sipMsg));
+        if (sipLen > 0) {
+            sentOverIms = _swu.sendEspInnerUdp(_swu.pcscfIp(), 5060, 5060, sipMsg, sipLen);
+            if (sentOverIms) _swu.appendDiag("SIP TX MESSAGE (SMS MO)");
+        }
+    }
+
+    uint32_t savedId = _smsStore.add(true, sentOverIms, to.c_str(), appNowTimestamp().c_str(), text.c_str());
+
+    String json = "{\"ok\":true,\"sent\":" + String(sentOverIms ? "true" : "false") +
+                  ",\"id\":" + String(savedId) +
+                  ",\"len\":" + String(rpLen) +
+                  ",\"rpData\":\"" + rpHex + "\"" +
+                  ",\"note\":\"" + (sentOverIms ? "Sent SIP MESSAGE over ESP tunnel" : "Saved in LittleFS; IMS not registered yet") + "\"}";
+    _server.send(200, "application/json", json);
+}
+
+void WebUiServer::handleApiSmsDelete() {
+    uint32_t id = static_cast<uint32_t>(strtoul(_server.arg("id").c_str(), nullptr, 10));
+    bool ok = _smsStore.removeById(id);
+    _server.send(ok ? 200 : 404, "application/json",
+                 ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Not found\"}");
+}
+
+void WebUiServer::handleApiSmsClear() {
+    _smsStore.clear();
+    _server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void WebUiServer::handleApiCarriers() {
+    String json = "{\"profiles\":[";
+    for (size_t i = 0; i < _carriers.count(); ++i) {
+        const CarrierProfile &c = _carriers.at(i);
+        if (i > 0) json += ",";
+        json += "{\"mcc\":\"" + jsonEscape(c.mcc) +
+                "\",\"mnc\":\"" + jsonEscape(c.mnc) +
+                "\",\"name\":\"" + jsonEscape(c.name) +
+                "\",\"epdgFqdn\":\"" + jsonEscape(c.epdgFqdn) +
+                "\",\"imsDomain\":\"" + jsonEscape(c.imsDomain) +
+                "\",\"apn\":\"" + jsonEscape(c.apn) +
+                "\",\"initPort\":" + String(c.initPort) +
+                ",\"useCertReq\":" + String(c.useCertReq ? "true" : "false") +
+                ",\"useEapOnly\":" + String(c.useEapOnly ? "true" : "false") +
+                ",\"useInitialContact\":" + String(c.useInitialContact ? "true" : "false") +
+                ",\"pcscfAttrType\":" + String(c.pcscfAttrType) +
+                ",\"pcscfOverride\":\"" + jsonEscape(c.pcscfOverride) + "\"}";
+    }
+    json += "]}";
+    _server.send(200, "application/json", json);
+}
+
+void WebUiServer::handleApiCarriersSave() {
+    CarrierProfile p;
+    snprintf(p.mcc, sizeof(p.mcc), "%s", _server.arg("mcc").c_str());
+    snprintf(p.mnc, sizeof(p.mnc), "%s", _server.arg("mnc").c_str());
+    snprintf(p.name, sizeof(p.name), "%s", _server.arg("name").c_str());
+    snprintf(p.epdgFqdn, sizeof(p.epdgFqdn), "%s", _server.arg("epdgFqdn").c_str());
+    snprintf(p.imsDomain, sizeof(p.imsDomain), "%s", _server.arg("imsDomain").c_str());
+    String apn = _server.arg("apn");
+    snprintf(p.apn, sizeof(p.apn), "%s", apn.length() ? apn.c_str() : "ims");
+    p.initPort = (_server.arg("initPort").toInt() == 4500) ? 4500 : 500;
+    p.useCertReq = (_server.arg("useCertReq") == "1" || _server.arg("useCertReq") == "true");
+    p.useEapOnly = (_server.arg("useEapOnly") == "1" || _server.arg("useEapOnly") == "true");
+    p.useInitialContact = (_server.arg("useInitialContact") == "1" || _server.arg("useInitialContact") == "true");
+    p.pcscfAttrType = (_server.arg("pcscfAttrType").toInt() == 16384) ? 16384 : 20;
+    snprintf(p.pcscfOverride, sizeof(p.pcscfOverride), "%s", _server.arg("pcscfOverride").c_str());
+
+    bool ok = _carriers.upsert(p);
+    _server.send(ok ? 200 : 400, "application/json",
+                 ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Invalid MCC/MNC or store full\"}");
+}
+
+void WebUiServer::handleApiCarriersDelete() {
+    bool ok = _carriers.remove(_server.arg("mcc").c_str(), _server.arg("mnc").c_str());
+    _server.send(ok ? 200 : 404, "application/json",
+                 ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Not found\"}");
+}
