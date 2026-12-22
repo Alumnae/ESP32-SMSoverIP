@@ -740,6 +740,70 @@ String appGetStatusText() {
            " SMS=" + String(g_smsStore.count());
 }
 
+bool appTunnelControl(bool start) {
+    if (!start) {
+        g_swu.stop();
+        g_sipRegSent = false;
+        g_call = ActiveCall{};
+        return true;
+    }
+    CarrierProfile prof = g_carriers.resolve(g_id.mcc, g_id.mnc);
+    return g_swu.start(g_id, nullptr, prof.initPort, &prof);
+}
+
+String appListProfilesText() {
+    g_lpa.refresh(g_euicc);
+    if (g_euicc.profileCount == 0) {
+        return String("No profiles found") + (g_euicc.lastError[0] ? String(": ") + g_euicc.lastError : "");
+    }
+    String out = "eUICC Profiles (" + String(g_euicc.profileCount) + "):\n";
+    for (size_t i = 0; i < g_euicc.profileCount; ++i) {
+        const EuiccProfile &p = g_euicc.profiles[i];
+        const char *label = p.nickname[0] ? p.nickname : (p.name[0] ? p.name : p.provider);
+        out += String(i + 1) + ". [" + (p.enabled ? "ON" : "OFF") + "] " +
+               String(label[0] ? label : "-") + "\n   " + String(p.iccid) + "\n";
+    }
+    out += "Use: /switch <1.." + String(g_euicc.profileCount) + "> or /switch <iccid>";
+    return out;
+}
+
+bool appSwitchProfile(const char *target, String &msgOut) {
+    if (!target || !target[0]) { msgOut = "Usage: /switch <index|iccid>"; return false; }
+    if (g_euicc.profileCount == 0) g_lpa.refresh(g_euicc);
+
+    String iccid;
+    if (strlen(target) <= 2 && target[0] >= '1' && target[0] <= '9') {
+        size_t idx = static_cast<size_t>(atoi(target));
+        if (idx >= 1 && idx <= g_euicc.profileCount) {
+            iccid = g_euicc.profiles[idx - 1].iccid;
+        }
+    } else {
+        iccid = target;
+    }
+    if (iccid.length() < 10) { msgOut = "Profile not found. Run /profiles first."; return false; }
+
+    bool wasUp = (g_swu.state() != SwuState::IDLE);
+    g_swu.stop();
+    g_sipRegSent = false;
+    g_call = ActiveCall{};
+
+    uint8_t rc = 0;
+    char err[96] = {0};
+    if (!g_lpa.enableProfile(iccid.c_str(), rc, err, sizeof(err))) {
+        msgOut = String("Switch failed (rc=") + String(rc) + "): " + String(err);
+        return false;
+    }
+    runSimProbe();
+    g_lpa.refresh(g_euicc);
+    if (wasUp) {
+        CarrierProfile prof = g_carriers.resolve(g_id.mcc, g_id.mnc);
+        g_swu.start(g_id, nullptr, prof.initPort, &prof);
+    }
+    msgOut = "Switched to " + iccid + " (" + String(g_id.mcc) + "-" + String(g_id.mnc) + ")" +
+             (wasUp ? "\nTunnel restarting..." : "");
+    return true;
+}
+
 TelegramBot &appTelegram() { return g_tg; }
 
 void setup() {
@@ -753,7 +817,8 @@ void setup() {
     g_smsStore.begin();
     g_carriers.begin();
     g_tg.begin();
-    g_tg.setCallbacks(appSendSms, appDialCall, appGetStatusText);
+    g_tg.setCallbacks(appSendSms, appDialCall, appGetStatusText, appTunnelControl,
+                      appListProfilesText, appSwitchProfile);
     g_ims.setCallback(onSmsReceived);
     g_swu.setInnerPacketCallback(onEspInnerIpPacket);
     g_sim.begin(SIM_CLK_HZ);

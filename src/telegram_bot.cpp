@@ -40,10 +40,14 @@ bool TelegramBot::begin() {
     return true;
 }
 
-void TelegramBot::setCallbacks(SmsSendCb smsCb, CallDialCb callCb, StatusCb statusCb) {
+void TelegramBot::setCallbacks(SmsSendCb smsCb, CallDialCb callCb, StatusCb statusCb,
+                               TunnelCb tunnelCb, ProfilesCb profilesCb, SwitchCb switchCb) {
     _smsCb = smsCb;
     _callCb = callCb;
     _statusCb = statusCb;
+    _tunnelCb = tunnelCb;
+    _profilesCb = profilesCb;
+    _switchCb = switchCb;
 }
 
 bool TelegramBot::load() {
@@ -372,11 +376,25 @@ void TelegramBot::processUpdates(const String &json) {
                     _pairCode[0] = '\0';
                     _enabled = true;
                     save();
-                    sendMessage(_chatId, "Paired with ESP32-SMSoverIP! Commands: /status, /sms <num> <text>, /call <num>", err);
+                    sendMessage(_chatId, "Paired with ESP32-SMSoverIP!\nCommands:\n/status\n/start | /stop\n/profiles\n/switch <idx|iccid>\n/sms <num> <text>\n/call <num>", err);
                 }
             } else if (_chatId[0] != '\0' && cidStr == String(_chatId)) {
                 if (text == "/status" && _statusCb) {
                     sendMessage(_chatId, _statusCb(), err);
+                } else if ((text == "/start" || text == "/vowifi_start" || text == "/vowifi start") && _tunnelCb) {
+                    bool ok = _tunnelCb(true);
+                    sendMessage(_chatId, ok ? "VoWiFi tunnel starting..." : "Failed to start VoWiFi tunnel", err);
+                } else if ((text == "/stop" || text == "/vowifi_stop" || text == "/vowifi stop") && _tunnelCb) {
+                    _tunnelCb(false);
+                    sendMessage(_chatId, "VoWiFi tunnel stopped", err);
+                } else if (text == "/profiles" && _profilesCb) {
+                    sendMessage(_chatId, _profilesCb(), err);
+                } else if (text.startsWith("/switch ") && _switchCb) {
+                    String target = text.substring(8);
+                    target.trim();
+                    String msg;
+                    _switchCb(target.c_str(), msg);
+                    sendMessage(_chatId, msg, err);
                 } else if (text.startsWith("/sms ") && _smsCb) {
                     int sp = text.indexOf(' ', 5);
                     if (sp > 5) {

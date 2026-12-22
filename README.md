@@ -17,7 +17,7 @@
 - **独立 `SWu` 隧道**：`IKE_SA_INIT` (DH-14) → `IKE_AUTH` (`EAP-AKA` 严格遵循 FIPS 186-2 `G(t,c)` PRF) → `IPsec ESP` (AES-CBC / HMAC-SHA256) + `DPD` (`exch=37`, `flags=0x28` RFC 7296) + 断线自动重连看门狗（65s 无 RX 自动重启）。
 - **IMS SMS over IP**：`SIP REGISTER`（`401` → `REGISTER+AKA` → `200 OK`）、`3GPP RP-DATA / TPDU`（`GSM-7` / `UCS-2`）、从下行短信自动学习 SMSC、3GPP TS 24.341 `RP-ACK`（按 `P-Asserted-Identity`/`From` + `In-Reply-To` 回包）、`LittleFS` 持久化存储、单条删除 / 清空、**CSV (UTF-8 BOM) / Excel (`.xls`) 导出**。
 - **VoWiFi 语音信令（无音频/RTP）**：支持来电自动应答 5 秒后挂断并记录主叫号码，以及去电拨号器（对端接听 `200 OK` 后立即 `ACK + BYE`）；内置 `MMTel` + `AMR-WB/AMR` SDP 与快速丢弃非 `5060` 端口 RTP 流量。
-- **Telegram Bot 路由**：通过 API Token 或 **二维码配对**（`/start <CODE>`），自动转发来信 / 来电，并支持 `/status`、`/sms <号码> <内容>`、`/call <号码>`。
+- **Telegram Bot 路由**：通过 API Token 或 **二维码配对**（`/start <CODE>`），自动转发来信 / 来电，并支持 `/status`、`/start`、`/stop`、`/profiles`、`/switch <序号|ICCID>`、`/sms <号码> <内容>`（支持完整 Unicode 与 emoji）、`/call <号码>`。
 - **多语言 Web UI + NTP 时间戳**：支持 **8 种语言**（Italiano / English / 简体中文 / 繁體中文 / Français / Deutsch / 日本語 / Español），并通过 NTP 输出可读时间戳（`YYYY-MM-DD HH:MM:SS`）。
 
 ### English
@@ -27,7 +27,7 @@
 - **Standalone `SWu` Tunnel**: `IKE_SA_INIT` (DH-14) → `IKE_AUTH` (`EAP-AKA` with exact FIPS 186-2 `G(t,c)` PRF) → `IPsec ESP` (AES-CBC / HMAC-SHA256) + `DPD` (`exch=37`, `flags=0x28` per RFC 7296) + auto-reconnect watchdog (65s RX silence trigger).
 - **IMS SMS over IP**: `SIP REGISTER` (`401` → `REGISTER+AKA` → `200 OK`), `3GPP RP-DATA / TPDU` (`GSM-7` / `UCS-2`), automatic SMSC learning from inbound SMS, 3GPP TS 24.341 `RP-ACK` (`P-Asserted-Identity`/`From` + `In-Reply-To`), persistent `LittleFS` archive, single/bulk delete, and **CSV (UTF-8 BOM) / Excel (`.xls`) export**.
 - **VoWiFi Voice Signaling (no RTP audio)**: Auto-answer inbound calls for 5 seconds and log caller ID, plus outbound dialer (immediate `ACK + BYE` on `200 OK`); includes `MMTel` + `AMR-WB/AMR` SDP and fast-drops non-`5060` RTP packets.
-- **Telegram Bot Routing**: Pair via API or **QR code** (`/start <CODE>`), auto-forward inbound SMS & calls, and control via `/status`, `/sms <number> <text>`, `/call <number>`.
+- **Telegram Bot Routing**: Pair via API or **QR code** (`/start <CODE>`), auto-forward inbound SMS & calls, and control via `/status`, `/start`, `/stop`, `/profiles`, `/switch <index|iccid>`, `/sms <number> <text>` (full Unicode & emoji), `/call <number>`.
 - **8-Language Web UI + NTP Timestamps**: Italiano, English, 简体中文, 繁體中文, Français, Deutsch, 日本語, Español, with human-readable NTP timestamps (`YYYY-MM-DD HH:MM:SS`).
 
 ---

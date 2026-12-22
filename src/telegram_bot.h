@@ -9,9 +9,15 @@ public:
     using SmsSendCb = bool (*)(const char *to, const char *text);
     using CallDialCb = bool (*)(const char *to);
     using StatusCb = String (*)();
+    using TunnelCb = bool (*)(bool start);
+    using ProfilesCb = String (*)();
+    using SwitchCb = bool (*)(const char *target, String &msgOut);
 
     bool begin();
-    void setCallbacks(SmsSendCb smsCb, CallDialCb callCb, StatusCb statusCb);
+    void setCallbacks(SmsSendCb smsCb, CallDialCb callCb, StatusCb statusCb,
+                      TunnelCb tunnelCb = nullptr,
+                      ProfilesCb profilesCb = nullptr,
+                      SwitchCb switchCb = nullptr);
 
     void poll();
     void queueNotification(const String &text);
@@ -50,6 +56,9 @@ private:
     SmsSendCb _smsCb = nullptr;
     CallDialCb _callCb = nullptr;
     StatusCb _statusCb = nullptr;
+    TunnelCb _tunnelCb = nullptr;
+    ProfilesCb _profilesCb = nullptr;
+    SwitchCb _switchCb = nullptr;
 
     bool load();
     bool save() const;
