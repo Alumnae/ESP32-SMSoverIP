@@ -92,6 +92,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <div style="display:flex;gap:8px">
         <button class="ok sm" onclick="vowifiStart()" data-i18n="btn_start_vw">Start VoWiFi</button>
         <button class="bad sm" onclick="vowifiStop()" data-i18n="btn_stop">Stop</button>
+        <button class="sec sm" onclick="loadSms();loadStatus();" data-i18n="btn_refresh">Aggiorna</button>
       </div>
     </div>
     <div class="grid" style="margin-top:12px" id="smsGrid"></div>
@@ -104,6 +105,11 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <button onclick="sendSms()" data-i18n="btn_send_sms">Send / Encode SMS</button>
     </div>
     <pre id="smsOut" style="display:none"></pre>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap">
+      <strong style="font-size:13px" data-i18n="log_title">Console Log (SWu / IMS / SIP)</strong>
+      <button class="sec sm" onclick="loadSms()" data-i18n="btn_refresh">Aggiorna</button>
+    </div>
+    <pre id="vwLog" style="max-height:130px;white-space:pre-wrap;word-break:break-word;color:#93c5fd">-</pre>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap">
       <strong style="font-size:13px" data-i18n="sms_archive">Archivio SMS (LittleFS)</strong>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -145,8 +151,8 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <span class="badge off" id="tgBadge">OFF</span>
     </div>
     <div class="row">
-      <input type="text" id="tgToken" placeholder="Bot Token (123456:ABC...)" style="flex:2;min-width:220px">
-      <input type="text" id="tgChatId" placeholder="Chat ID (auto da QR)" style="flex:1;min-width:140px">
+      <input type="text" id="tgToken" data-i18n-ph="ph_tg_token" placeholder="Bot Token (123456:ABC...)" style="flex:2;min-width:220px">
+      <input type="text" id="tgChatId" data-i18n-ph="ph_tg_chat" placeholder="Chat ID (auto da QR)" style="flex:1;min-width:140px">
       <label style="font-size:12px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="tgEnabled"> <span data-i18n="tg_on">Attivo</span></label>
     </div>
     <div class="row">
@@ -167,35 +173,35 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <strong data-i18n="carriers_title">Profili operatore (LittleFS, nessun reflash)</strong>
-      <button class="sec sm" onclick="loadCarriers()">Ricarica</button>
+      <button class="sec sm" onclick="loadCarriers()" data-i18n="btn_reload">Ricarica</button>
     </div>
     <div class="row">
       <input type="text" id="cpMcc" placeholder="MCC" style="max-width:70px">
       <input type="text" id="cpMnc" placeholder="MNC" style="max-width:70px">
-      <input type="text" id="cpName" placeholder="Nome" style="max-width:130px">
-      <input type="text" id="cpApn" placeholder="APN (ims)" value="ims" style="max-width:100px">
+      <input type="text" id="cpName" data-i18n-ph="ph_cp_name" placeholder="Nome" style="max-width:130px">
+      <input type="text" id="cpApn" data-i18n-ph="ph_cp_apn" placeholder="APN (ims)" value="ims" style="max-width:100px">
       <input type="text" id="cpPort" placeholder="500/4500" value="500" style="max-width:90px">
       <input type="text" id="cpPcscf" placeholder="P-CSCF attr (20/16384)" value="20" style="max-width:110px">
       <label style="font-size:12px"><input type="checkbox" id="cpCert" checked> CERTREQ</label>
       <label style="font-size:12px"><input type="checkbox" id="cpEap" checked> EAP_ONLY</label>
       <label style="font-size:12px"><input type="checkbox" id="cpInit" checked> INIT_CNT</label>
-      <button class="ok sm" onclick="saveCarrier()">Salva profilo</button>
+      <button class="ok sm" onclick="saveCarrier()" data-i18n="btn_save_prof">Salva profilo</button>
     </div>
     <div style="overflow-x:auto;margin-top:8px">
       <table>
-        <thead><tr><th>PLMN</th><th>Nome</th><th>APN / Porta</th><th>Flag</th><th></th></tr></thead>
+        <thead><tr><th data-i18n="th_plmn">PLMN</th><th data-i18n="th_name">Nome</th><th data-i18n="th_apn_port">APN / Porta</th><th data-i18n="th_flags">Flag</th><th></th></tr></thead>
         <tbody id="carrierBody"></tbody>
       </table>
     </div>
   </div>
 
   <div class="card">
-    <strong>Console APDU (ISO 7816-3 T=0)</strong>
+    <strong data-i18n="apdu_title">Console APDU (ISO 7816-3 T=0)</strong>
     <div class="row">
       <input type="text" id="apduIn" value="00 A4 04 00 10 A0 00 00 05 59 10 10 FF FF FF FF 89 00 00 01 00" placeholder="HEX APDU">
-      <button onclick="sendApdu()">Invia APDU</button>
+      <button onclick="sendApdu()" data-i18n="btn_send_apdu">Invia APDU</button>
     </div>
-    <pre id="apduOut">Pronto.</pre>
+    <pre id="apduOut" data-i18n="apdu_ready">Pronto.</pre>
   </div>
 </div>
 <div id="toast"></div>
@@ -216,15 +222,15 @@ async function loadStatus() {
   const s = await r.json();
   document.getElementById('statusGrid').innerHTML = [
     kv('EID', s.eid),
-    kv('Spec SGP.22', s.specVersion),
-    kv('Active ICCID', s.iccid),
+    kv(t('k_spec'), s.specVersion),
+    kv(t('k_iccid'), s.iccid),
     kv('IMSI', s.imsi),
     kv('MCC / MNC', (s.mcc && s.mnc) ? `${s.mcc} / ${s.mnc}` : '-'),
     kv('SMSC', s.smsc),
-    kv('ePDG FQDN', s.epdgFqdn),
-    kv('IMS Domain', s.imsDomain),
-    kv('Wi-Fi IP', s.ip),
-    kv('Free Heap', s.freeHeap + ' B'),
+    kv(t('k_epdg_fqdn'), s.epdgFqdn),
+    kv(t('k_ims_dom'), s.imsDomain),
+    kv(t('k_wifi_ip'), s.ip),
+    kv(t('k_heap'), s.freeHeap + ' B'),
     kv('ATR', s.atr),
   ].join('');
 }
@@ -294,6 +300,11 @@ async function loadSms() {
     kv(t('k_txrx'), `${d.txCount} / ${d.rxCount}`),
     kv(t('k_err'), d.lastError),
   ].join('');
+  const logEl = document.getElementById('vwLog');
+  if (logEl) {
+    logEl.textContent = d.diagInfo ? d.diagInfo.split(' | ').join('\n') : '-';
+    logEl.scrollTop = logEl.scrollHeight;
+  }
   const body = document.getElementById('smsBody');
   if (!d.messages || d.messages.length === 0) {
     body.innerHTML = '<tr><td colspan="5" style="color:#94a3b8">Nessun SMS salvato.</td></tr>';
@@ -329,7 +340,9 @@ async function vowifiStart() {
   const r = await fetch('/api/vowifi/start', { method:'POST', body:new URLSearchParams(epdg ? { epdg } : {}) });
   const d = await r.json();
   toast(d.ok ? 'IKE_SA_INIT inviato' : (d.error || 'Errore SWu'), !d.ok);
-  setTimeout(loadSms, 1200);
+  setTimeout(() => { loadSms(); loadStatus(); }, 1000);
+  setTimeout(() => { loadSms(); loadStatus(); }, 3500);
+  setTimeout(() => { loadSms(); loadStatus(); }, 8000);
 }
 async function vowifiStop() {
   await fetch('/api/vowifi/stop', { method:'POST' });
@@ -413,104 +426,136 @@ const I18N = {
   it: {
     sim_status:"Stato eUICC & SIM attiva", btn_reset:"Reset & Leggi USIM", btn_refresh:"Aggiorna", profiles_title:"Profili installati",
     th_profile:"Profilo / Provider", th_iccid:"ICCID", th_state:"Stato", th_actions:"Azioni",
-    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Avvia VoWiFi", btn_stop:"Ferma",
-    ph_epdg:"Override FQDN ePDG (opzionale)", ph_sms_text:"Testo SMS (GSM-7 / UCS-2)", btn_send_sms:"Invia SMS",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Avvia VoWiFi", btn_stop:"Ferma", log_title:"Console Log (SWu / IMS / SIP)",
+    ph_epdg:"Override FQDN ePDG (opzionale)", ph_sms_text:"Testo SMS (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Invia SMS",
     sms_archive:"Archivio SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Svuota tutto",
     th_type:"Tipo", th_contact:"Contatto", th_time:"Ora", th_message:"Messaggio", th_delete:"Elimina", th_number:"Numero",
     calls_title:"Chiamate VoWiFi (auto-risposta 5s / dialer auto-BYE)", btn_dial:"Chiama (auto-BYE)", btn_hangup:"Riaggancia",
     tg_title:"Routing Bot Telegram (API / QR)", tg_on:"Attivo", tg_pair:"Abbina con QR", tg_test:"Test", btn_save:"Salva",
-    carriers_title:"Profili operatore (LittleFS)",
+    ph_tg_token:"Bot Token (123456:ABC...)", ph_tg_chat:"Chat ID (auto da QR)",
+    carriers_title:"Profili operatore (LittleFS)", btn_reload:"Ricarica", btn_save_prof:"Salva profilo",
+    ph_cp_name:"Nome", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Nome", th_apn_port:"APN / Porta", th_flags:"Flag",
+    apdu_title:"Console APDU (ISO 7816-3 T=0)", btn_send_apdu:"Invia APDU", apdu_ready:"Pronto.",
+    k_spec:"Spec SGP.22", k_iccid:"ICCID attivo", k_ims_dom:"Dominio IMS", k_wifi_ip:"IP Wi-Fi", k_heap:"Heap libero",
     k_swu:"Stato SWu", k_epdg_fqdn:"ePDG FQDN", k_epdg_ip:"IP ePDG", k_inner_ip:"IP Interno", k_pcscf:"IP P-CSCF",
     k_ims:"Reg. IMS", k_msisdn:"Numero SIM", k_txrx:"TX / RX", k_err:"Ultimo Errore"
   },
   en: {
     sim_status:"eUICC & Active SIM Status", btn_reset:"Reset & Read USIM", btn_refresh:"Refresh", profiles_title:"Installed Profiles",
     th_profile:"Profile / Provider", th_iccid:"ICCID", th_state:"Status", th_actions:"Actions",
-    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Start VoWiFi", btn_stop:"Stop",
-    ph_epdg:"ePDG FQDN override (optional)", ph_sms_text:"SMS text (GSM-7 / UCS-2)", btn_send_sms:"Send SMS",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Start VoWiFi", btn_stop:"Stop", log_title:"Console Log (SWu / IMS / SIP)",
+    ph_epdg:"ePDG FQDN override (optional)", ph_sms_text:"SMS text (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Send SMS",
     sms_archive:"SMS Archive (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Clear All",
     th_type:"Type", th_contact:"Contact", th_time:"Time", th_message:"Message", th_delete:"Delete", th_number:"Number",
     calls_title:"VoWiFi Calls (auto-answer 5s / auto-BYE dialer)", btn_dial:"Call (auto-BYE)", btn_hangup:"Hang Up",
     tg_title:"Telegram Bot Routing (API / QR)", tg_on:"Enabled", tg_pair:"Pair via QR", tg_test:"Test", btn_save:"Save",
-    carriers_title:"Carrier Profiles (LittleFS)",
+    ph_tg_token:"Bot Token (123456:ABC...)", ph_tg_chat:"Chat ID (auto from QR)",
+    carriers_title:"Carrier Profiles (LittleFS)", btn_reload:"Reload", btn_save_prof:"Save Profile",
+    ph_cp_name:"Name", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Name", th_apn_port:"APN / Port", th_flags:"Flags",
+    apdu_title:"APDU Console (ISO 7816-3 T=0)", btn_send_apdu:"Send APDU", apdu_ready:"Ready.",
+    k_spec:"SGP.22 Spec", k_iccid:"Active ICCID", k_ims_dom:"IMS Domain", k_wifi_ip:"Wi-Fi IP", k_heap:"Free Heap",
     k_swu:"SWu State", k_epdg_fqdn:"ePDG FQDN", k_epdg_ip:"ePDG IP", k_inner_ip:"Inner IP", k_pcscf:"P-CSCF IP",
     k_ims:"IMS Reg", k_msisdn:"SIM Number", k_txrx:"TX / RX", k_err:"Last Error"
   },
   "zh-Hans": {
     sim_status:"eUICC 与当前 SIM 状态", btn_reset:"复位并读取 USIM", btn_refresh:"刷新", profiles_title:"已安装配置文件",
     th_profile:"配置文件 / 运营商", th_iccid:"ICCID", th_state:"状态", th_actions:"操作",
-    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"启动 VoWiFi", btn_stop:"停止",
-    ph_epdg:"ePDG FQDN 覆盖（可选）", ph_sms_text:"短信内容 (GSM-7 / UCS-2)", btn_send_sms:"发送短信",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"启动 VoWiFi", btn_stop:"停止", log_title:"运行日志 (SWu / IMS / SIP)",
+    ph_epdg:"ePDG FQDN 覆盖（可选）", ph_sms_text:"短信内容 (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"发送短信",
     sms_archive:"短信记录 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"清空",
     th_type:"类型", th_contact:"联系人", th_time:"时间", th_message:"内容", th_delete:"删除", th_number:"号码",
     calls_title:"VoWiFi 通话 (5秒自动接听 / 自动挂断)", btn_dial:"拨打 (自动挂断)", btn_hangup:"挂断",
     tg_title:"Telegram 机器人路由 (API / 二维码)", tg_on:"启用", tg_pair:"二维码配对", tg_test:"测试", btn_save:"保存",
-    carriers_title:"运营商配置 (LittleFS)",
+    ph_tg_token:"Bot Token (123456:ABC...)", ph_tg_chat:"Chat ID（扫码自动填入）",
+    carriers_title:"运营商配置 (LittleFS)", btn_reload:"重新加载", btn_save_prof:"保存配置",
+    ph_cp_name:"名称", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"名称", th_apn_port:"APN / 端口", th_flags:"标志",
+    apdu_title:"APDU 控制台 (ISO 7816-3 T=0)", btn_send_apdu:"发送 APDU", apdu_ready:"就绪。",
+    k_spec:"SGP.22 版本", k_iccid:"当前 ICCID", k_ims_dom:"IMS 域名", k_wifi_ip:"Wi-Fi IP", k_heap:"可用内存",
     k_swu:"SWu 状态", k_epdg_fqdn:"ePDG 域名", k_epdg_ip:"ePDG IP", k_inner_ip:"内网 IP", k_pcscf:"P-CSCF IP",
     k_ims:"IMS 注册", k_msisdn:"本机号码", k_txrx:"发送 / 接收", k_err:"最近错误"
   },
   "zh-Hant": {
     sim_status:"eUICC 與目前 SIM 狀態", btn_reset:"重設並讀取 USIM", btn_refresh:"重新整理", profiles_title:"已安裝設定檔",
     th_profile:"設定檔 / 電信商", th_iccid:"ICCID", th_state:"狀態", th_actions:"操作",
-    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"啟動 VoWiFi", btn_stop:"停止",
-    ph_epdg:"ePDG FQDN 覆寫（選填）", ph_sms_text:"簡訊內容 (GSM-7 / UCS-2)", btn_send_sms:"傳送簡訊",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"啟動 VoWiFi", btn_stop:"停止", log_title:"執行紀錄 (SWu / IMS / SIP)",
+    ph_epdg:"ePDG FQDN 覆寫（選填）", ph_sms_text:"簡訊內容 (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"傳送簡訊",
     sms_archive:"簡訊紀錄 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"清空",
     th_type:"類型", th_contact:"聯絡人", th_time:"時間", th_message:"內容", th_delete:"刪除", th_number:"號碼",
     calls_title:"VoWiFi 通話 (5秒自動接聽 / 自動掛斷)", btn_dial:"撥打 (自動掛斷)", btn_hangup:"掛斷",
     tg_title:"Telegram 機器人路由 (API / QR)", tg_on:"啟用", tg_pair:"QR 配對", tg_test:"測試", btn_save:"儲存",
-    carriers_title:"電信商設定 (LittleFS)",
+    ph_tg_token:"Bot Token (123456:ABC...)", ph_tg_chat:"Chat ID（掃碼自動填入）",
+    carriers_title:"電信商設定 (LittleFS)", btn_reload:"重新載入", btn_save_prof:"儲存設定",
+    ph_cp_name:"名稱", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"名稱", th_apn_port:"APN / 連接埠", th_flags:"旗標",
+    apdu_title:"APDU 主控台 (ISO 7816-3 T=0)", btn_send_apdu:"傳送 APDU", apdu_ready:"就緒。",
+    k_spec:"SGP.22 版本", k_iccid:"目前 ICCID", k_ims_dom:"IMS 網域", k_wifi_ip:"Wi-Fi IP", k_heap:"可用記憶體",
     k_swu:"SWu 狀態", k_epdg_fqdn:"ePDG 網域", k_epdg_ip:"ePDG IP", k_inner_ip:"內網 IP", k_pcscf:"P-CSCF IP",
     k_ims:"IMS 註冊", k_msisdn:"門號", k_txrx:"傳送 / 接收", k_err:"最近錯誤"
   },
   fr: {
     sim_status:"État eUICC & SIM active", btn_reset:"Réinit. USIM", btn_refresh:"Actualiser", profiles_title:"Profils installés",
     th_profile:"Profil / Opérateur", th_iccid:"ICCID", th_state:"État", th_actions:"Actions",
-    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Démarrer VoWiFi", btn_stop:"Arrêter",
-    ph_epdg:"FQDN ePDG personnalisé (optionnel)", ph_sms_text:"Texte SMS (GSM-7 / UCS-2)", btn_send_sms:"Envoyer SMS",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Démarrer VoWiFi", btn_stop:"Arrêter", log_title:"Journal Console (SWu / IMS / SIP)",
+    ph_epdg:"FQDN ePDG personnalisé (optionnel)", ph_sms_text:"Texte SMS (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Envoyer SMS",
     sms_archive:"Archive SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Tout effacer",
     th_type:"Type", th_contact:"Contact", th_time:"Heure", th_message:"Message", th_delete:"Supprimer", th_number:"Numéro",
     calls_title:"Appels VoWiFi (rép. auto 5s / raccroché auto)", btn_dial:"Appeler (auto-BYE)", btn_hangup:"Raccrocher",
     tg_title:"Routage Bot Telegram (API / QR)", tg_on:"Actif", tg_pair:"Associer QR", tg_test:"Test", btn_save:"Enregistrer",
-    carriers_title:"Profils opérateur (LittleFS)",
+    ph_tg_token:"Token Bot (123456:ABC...)", ph_tg_chat:"Chat ID (auto depuis QR)",
+    carriers_title:"Profils opérateur (LittleFS)", btn_reload:"Recharger", btn_save_prof:"Enregistrer",
+    ph_cp_name:"Nom", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Nom", th_apn_port:"APN / Port", th_flags:"Drapeaux",
+    apdu_title:"Console APDU (ISO 7816-3 T=0)", btn_send_apdu:"Envoyer APDU", apdu_ready:"Prêt.",
+    k_spec:"Spec SGP.22", k_iccid:"ICCID actif", k_ims_dom:"Domaine IMS", k_wifi_ip:"IP Wi-Fi", k_heap:"Mémoire libre",
     k_swu:"État SWu", k_epdg_fqdn:"FQDN ePDG", k_epdg_ip:"IP ePDG", k_inner_ip:"IP Interne", k_pcscf:"IP P-CSCF",
     k_ims:"Enreg. IMS", k_msisdn:"Numéro SIM", k_txrx:"TX / RX", k_err:"Dernière erreur"
   },
   de: {
     sim_status:"eUICC & aktive SIM", btn_reset:"USIM zurücksetzen", btn_refresh:"Aktualisieren", profiles_title:"Installierte Profile",
     th_profile:"Profil / Anbieter", th_iccid:"ICCID", th_state:"Status", th_actions:"Aktionen",
-    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"VoWiFi starten", btn_stop:"Stoppen",
-    ph_epdg:"ePDG-FQDN überschreiben (optional)", ph_sms_text:"SMS-Text (GSM-7 / UCS-2)", btn_send_sms:"SMS senden",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"VoWiFi starten", btn_stop:"Stoppen", log_title:"Konsolenprotokoll (SWu / IMS / SIP)",
+    ph_epdg:"ePDG-FQDN überschreiben (optional)", ph_sms_text:"SMS-Text (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"SMS senden",
     sms_archive:"SMS-Archiv (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Alle löschen",
     th_type:"Typ", th_contact:"Kontakt", th_time:"Zeit", th_message:"Nachricht", th_delete:"Löschen", th_number:"Nummer",
     calls_title:"VoWiFi-Anrufe (Auto-Antwort 5s / Auto-BYE)", btn_dial:"Anrufen (Auto-BYE)", btn_hangup:"Auflegen",
     tg_title:"Telegram-Bot-Routing (API / QR)", tg_on:"Aktiv", tg_pair:"Per QR koppeln", tg_test:"Test", btn_save:"Speichern",
-    carriers_title:"Netzbetreiberprofile (LittleFS)",
+    ph_tg_token:"Bot-Token (123456:ABC...)", ph_tg_chat:"Chat-ID (auto per QR)",
+    carriers_title:"Netzbetreiberprofile (LittleFS)", btn_reload:"Neu laden", btn_save_prof:"Profil speichern",
+    ph_cp_name:"Name", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Name", th_apn_port:"APN / Port", th_flags:"Flags",
+    apdu_title:"APDU-Konsole (ISO 7816-3 T=0)", btn_send_apdu:"APDU senden", apdu_ready:"Bereit.",
+    k_spec:"SGP.22-Spec", k_iccid:"Aktive ICCID", k_ims_dom:"IMS-Domain", k_wifi_ip:"WLAN-IP", k_heap:"Freier Heap",
     k_swu:"SWu-Status", k_epdg_fqdn:"ePDG-FQDN", k_epdg_ip:"ePDG-IP", k_inner_ip:"Interne IP", k_pcscf:"P-CSCF-IP",
     k_ims:"IMS-Reg.", k_msisdn:"SIM-Nummer", k_txrx:"TX / RX", k_err:"Letzter Fehler"
   },
   ja: {
     sim_status:"eUICC・SIM 状態", btn_reset:"USIM リセット", btn_refresh:"更新", profiles_title:"プロファイル一覧",
     th_profile:"プロファイル / キャリア", th_iccid:"ICCID", th_state:"状態", th_actions:"操作",
-    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"VoWiFi 開始", btn_stop:"停止",
-    ph_epdg:"ePDG FQDN 指定（任意）", ph_sms_text:"SMS 本文 (GSM-7 / UCS-2)", btn_send_sms:"SMS 送信",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"VoWiFi 開始", btn_stop:"停止", log_title:"コンソールログ (SWu / IMS / SIP)",
+    ph_epdg:"ePDG FQDN 指定（任意）", ph_sms_text:"SMS 本文 (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"SMS 送信",
     sms_archive:"SMS 保存履歴 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"全削除",
     th_type:"種別", th_contact:"宛先", th_time:"時刻", th_message:"本文", th_delete:"削除", th_number:"番号",
     calls_title:"VoWiFi 通話 (5秒自動応答 / 自動切断)", btn_dial:"発信 (自動切断)", btn_hangup:"切断",
     tg_title:"Telegram Bot ルーティング (API / QR)", tg_on:"有効", tg_pair:"QR ペアリング", tg_test:"テスト", btn_save:"保存",
-    carriers_title:"キャリア設定 (LittleFS)",
+    ph_tg_token:"Bot トークン (123456:ABC...)", ph_tg_chat:"Chat ID（QRで自動取得）",
+    carriers_title:"キャリア設定 (LittleFS)", btn_reload:"再読込", btn_save_prof:"設定を保存",
+    ph_cp_name:"名前", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"名前", th_apn_port:"APN / ポート", th_flags:"フラグ",
+    apdu_title:"APDU コンソール (ISO 7816-3 T=0)", btn_send_apdu:"APDU 送信", apdu_ready:"待機中。",
+    k_spec:"SGP.22 仕様", k_iccid:"有効 ICCID", k_ims_dom:"IMS ドメイン", k_wifi_ip:"Wi-Fi IP", k_heap:"空きヒープ",
     k_swu:"SWu 状態", k_epdg_fqdn:"ePDG FQDN", k_epdg_ip:"ePDG IP", k_inner_ip:"内部 IP", k_pcscf:"P-CSCF IP",
     k_ims:"IMS 登録", k_msisdn:"SIM 番号", k_txrx:"送信 / 受信", k_err:"最新エラー"
   },
   es: {
     sim_status:"Estado eUICC y SIM activa", btn_reset:"Reiniciar USIM", btn_refresh:"Actualizar", profiles_title:"Perfiles instalados",
     th_profile:"Perfil / Operador", th_iccid:"ICCID", th_state:"Estado", th_actions:"Acciones",
-    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Iniciar VoWiFi", btn_stop:"Detener",
-    ph_epdg:"FQDN ePDG personalizado (opcional)", ph_sms_text:"Texto SMS (GSM-7 / UCS-2)", btn_send_sms:"Enviar SMS",
+    sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Iniciar VoWiFi", btn_stop:"Detener", log_title:"Registro Consola (SWu / IMS / SIP)",
+    ph_epdg:"FQDN ePDG personalizado (opcional)", ph_sms_text:"Texto SMS (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Enviar SMS",
     sms_archive:"Archivo SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Borrar todo",
     th_type:"Tipo", th_contact:"Contacto", th_time:"Hora", th_message:"Mensaje", th_delete:"Eliminar", th_number:"Número",
     calls_title:"Llamadas VoWiFi (resp. auto 5s / colgar auto)", btn_dial:"Llamar (auto-BYE)", btn_hangup:"Colgar",
     tg_title:"Enrutamiento Bot Telegram (API / QR)", tg_on:"Activo", tg_pair:"Vincular QR", tg_test:"Test", btn_save:"Guardar",
-    carriers_title:"Perfiles de operador (LittleFS)",
+    ph_tg_token:"Token Bot (123456:ABC...)", ph_tg_chat:"Chat ID (auto por QR)",
+    carriers_title:"Perfiles de operador (LittleFS)", btn_reload:"Recargar", btn_save_prof:"Guardar perfil",
+    ph_cp_name:"Nombre", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Nombre", th_apn_port:"APN / Puerto", th_flags:"Banderas",
+    apdu_title:"Consola APDU (ISO 7816-3 T=0)", btn_send_apdu:"Enviar APDU", apdu_ready:"Listo.",
+    k_spec:"Spec SGP.22", k_iccid:"ICCID activo", k_ims_dom:"Dominio IMS", k_wifi_ip:"IP Wi-Fi", k_heap:"Heap libre",
     k_swu:"Estado SWu", k_epdg_fqdn:"FQDN ePDG", k_epdg_ip:"IP ePDG", k_inner_ip:"IP Interna", k_pcscf:"IP P-CSCF",
     k_ims:"Reg. IMS", k_msisdn:"Número SIM", k_txrx:"TX / RX", k_err:"Último error"
   }
@@ -531,6 +576,7 @@ function setLang(lang) {
     const k = el.getAttribute('data-i18n-ph');
     if (I18N[lang][k]) el.placeholder = I18N[lang][k];
   });
+  if (typeof loadStatus === 'function') loadStatus();
   if (typeof loadSms === 'function') loadSms();
 }
 async function loadTg() {

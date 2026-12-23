@@ -244,8 +244,8 @@ bool TelegramBot::apiGet(const String &path, String &bodyOut, String &errOut) {
 
     WiFiClientSecure client;
     client.setInsecure();
-    client.setTimeout(3500);
-    if (!client.connect(kTgHost, kTgPort, 3500)) {
+    client.setTimeout(2000);
+    if (!client.connect(kTgHost, kTgPort, 2000)) {
         errOut = "TLS connect failed";
         return false;
     }
@@ -254,8 +254,8 @@ bool TelegramBot::apiGet(const String &path, String &bodyOut, String &errOut) {
     client.print(req);
 
     uint32_t t0 = millis();
-    while (!client.available() && (millis() - t0) < 3500) {
-        delay(10);
+    while (!client.available() && (millis() - t0) < 2000) {
+        delay(5);
     }
 
     String resp;
@@ -264,8 +264,8 @@ bool TelegramBot::apiGet(const String &path, String &bodyOut, String &errOut) {
         while (client.available() && resp.length() < 4096) {
             resp += static_cast<char>(client.read());
         }
-        if ((millis() - t0) > 4000) break;
-        delay(5);
+        if ((millis() - t0) > 2500) break;
+        delay(2);
     }
     client.stop();
 
@@ -430,17 +430,22 @@ void TelegramBot::poll() {
         return;
     }
 
-    // 2. Poll incoming updates (pairing / commands) every 8s.
+    // 2. Poll incoming updates (pairing / commands) with exponential backoff on TLS errors.
     uint32_t now = millis();
-    if ((now - _lastPollMs) < 8000) return;
+    if ((now - _lastPollMs) < _pollIntervalMs) return;
     _lastPollMs = now;
 
     String body, err;
     String path = String("/bot") + _botToken + "/getUpdates?limit=5&timeout=0&offset=" + String(static_cast<long long>(_updateOffset));
     if (apiGet(path, body, err)) {
+        _failStreak = 0;
+        _pollIntervalMs = 8000;
+        _lastError[0] = '\0';
         processUpdates(body);
     } else if (err.length() > 0) {
         snprintf(_lastError, sizeof(_lastError), "%s", err.c_str());
+        if (_failStreak < 3) _failStreak++;
+        _pollIntervalMs = (_failStreak == 1) ? 20000 : (_failStreak == 2 ? 40000 : 60000);
     }
 }
 

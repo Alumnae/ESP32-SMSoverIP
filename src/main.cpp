@@ -838,7 +838,13 @@ void setup() {
 void loop() {
     g_web.handleClient();
     g_swu.poll();
-    g_tg.poll();
+    bool busyCallOrIke = (g_call.state != CallState::NONE) ||
+                         (g_swu.state() != SwuState::IDLE &&
+                          g_swu.state() != SwuState::TUNNEL_UP &&
+                          g_swu.state() != SwuState::ERROR);
+    if (!busyCallOrIke) {
+        g_tg.poll();
+    }
     if (g_swu.state() == SwuState::TUNNEL_UP) {
         if (!g_sipRegSent) {
             g_sipRegSent = true;

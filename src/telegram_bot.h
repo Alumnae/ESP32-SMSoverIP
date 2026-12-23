@@ -45,6 +45,8 @@ private:
     char _lastError[96] = {0};
     int64_t _updateOffset = 0;
     uint32_t _lastPollMs = 0;
+    uint32_t _pollIntervalMs = 8000;
+    uint8_t _failStreak = 0;
 
     static constexpr const char *kPath = "/telegram.tsv";
     static constexpr size_t kQueueMax = 8;
