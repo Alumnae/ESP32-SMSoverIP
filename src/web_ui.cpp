@@ -203,6 +203,13 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <strong data-i18n="carriers_title">Profili operatore (LittleFS, nessun reflash)</strong>
       <button class="sec sm" onclick="loadCarriers()" data-i18n="btn_reload">Ricarica</button>
     </div>
+    <form class="row" onsubmit="event.preventDefault(); saveSipImei()">
+      <label for="sipImei">IMEI SIP del dispositivo</label>
+      <input type="text" id="sipImei" inputmode="numeric" pattern="[0-9]{15}" maxlength="15"
+             autocomplete="off" placeholder="15 cifre" style="max-width:180px">
+      <button class="sec sm" type="submit">Salva IMEI</button>
+      <span id="sipImeiStatus" role="status"></span>
+    </form>
     <div class="row">
       <input type="text" id="cpMcc" placeholder="MCC" style="max-width:70px">
       <input type="text" id="cpMnc" placeholder="MNC" style="max-width:70px">
@@ -261,6 +268,7 @@ function showPage(name) {
   localStorage.setItem('activePanel', name);
   if (name === 'profiles') loadProfiles();
   if (name === 'sms') loadSms();
+  if (name === 'carriers') loadSipImei();
 }
 document.querySelectorAll('.nav-button').forEach(el => el.addEventListener('click', () => showPage(el.dataset.page)));
 function kv(k, v) {
@@ -454,6 +462,34 @@ async function hangupCall() {
   await fetch('/api/calls/hangup', { method:'POST' });
   toast('Chiamata terminata');
   await loadCalls();
+}
+async function loadSipImei() {
+  const field = document.getElementById('sipImei');
+  field.disabled = true;
+  try {
+    const r = await fetch('/api/ims/imei', { cache:'no-store' });
+    if (!r.ok) throw new Error();
+    field.value = (await r.json()).imei;
+    field.disabled = false;
+    document.getElementById('sipImeiStatus').textContent = '';
+  } catch {
+    document.getElementById('sipImeiStatus').textContent = 'Impossibile leggere l’IMEI SIP.';
+  }
+}
+async function saveSipImei() {
+  const field = document.getElementById('sipImei');
+  if (field.disabled) return;
+  const status = document.getElementById('sipImeiStatus');
+  field.disabled = true;
+  try {
+    const r = await fetch('/api/ims/imei', { method:'POST', body:new URLSearchParams({ imei:field.value }) });
+    const d = await r.json();
+    status.textContent = d.ok ? 'Salvato. Usato dalla prossima registrazione IMS.' : d.error;
+  } catch {
+    status.textContent = 'Impossibile salvare l’IMEI SIP.';
+  } finally {
+    field.disabled = false;
+  }
 }
 async function loadCarriers() {
   const r = await fetch('/api/carriers');
@@ -794,6 +830,22 @@ extern bool appHangupCall();
 extern String appGetCallsJson();
 
 void WebUiServer::begin(uint16_t port) {
+    _ims.loadSipImei();
+    _server.on("/api/ims/imei", HTTP_GET, [this]() {
+        _server.sendHeader("Cache-Control", "no-store");
+        _server.send(200, "application/json", String("{\"imei\":\"") + _ims.sipImei() + "\"}");
+    });
+    _server.on("/api/ims/imei", HTTP_POST, [this]() {
+        const String imei = _server.arg("imei");
+        if (!_server.hasArg("imei") ||
+            (imei.length() && (imei.length() != 15 || strspn(imei.c_str(), "0123456789") != 15))) {
+            _server.send(400, "application/json", "{\"ok\":false,\"error\":\"Inserisci 15 cifre o lascia il campo vuoto.\"}");
+        } else if (!_ims.saveSipImei(imei.c_str())) {
+            _server.send(500, "application/json", "{\"ok\":false,\"error\":\"Salvataggio nella memoria del dispositivo non riuscito.\"}");
+        } else {
+            _server.send(200, "application/json", "{\"ok\":true}");
+        }
+    });
     _server.on("/", HTTP_GET, [this]() { handleRoot(); });
     _server.on("/api/status", HTTP_GET, [this]() { handleApiStatus(); });
     _server.on("/api/profiles", HTTP_GET, [this]() { handleApiProfiles(); });

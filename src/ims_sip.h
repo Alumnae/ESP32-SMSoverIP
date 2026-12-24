@@ -25,6 +25,9 @@ public:
 
     void setCallback(SmsCallback cb) { _cb = cb; }
     void setCarrierProfile(const CarrierProfile &profile);
+    void loadSipImei();
+    bool saveSipImei(const char *imei);
+    const char *sipImei() const { return _sipImei; }
     bool isRegistered() const { return _registered; }
     void resetRegistration() { _registered = false; _useSecAgree = false; _securityVerify[0] = '\0'; _serviceRoute[0] = '\0'; _callId[0] = '\0'; }
     void setUseSecAgree(bool on) { _useSecAgree = on; }
@@ -112,6 +115,7 @@ private:
     char _securityVerify[384] = {0};
     char _msisdn[32] = {0};
     char _paniNodeId[13] = "001122334455";
+    char _sipImei[16] = {};
     char _securityClientAlg[24] = "hmac-sha-1-96";
     char _securityClientEalg[24] = "aes-cbc";
     char _smsTargetUri[96] = {0};

@@ -69,8 +69,9 @@
 
 ## 一键刷机（免编译） / One-Click Flashing (Prebuilt)
 
-`flash/` 目录已包含编译好的完整固件与一键脚本（**ESP32-S3 N16R8, 16MB Flash**）。  
-The `flash/` folder includes prebuilt binaries and one-click scripts (**ESP32-S3 N16R8, 16MB Flash**).
+从 [GitHub Releases](https://github.com/Alumnae/ESP32-SMSoverIP/releases/latest) 下载完整镜像或刷机 ZIP（**ESP32-S3 N16R8, 16MB Flash**）。
+
+Download the merged image or flashing ZIP from [GitHub Releases](https://github.com/Alumnae/ESP32-SMSoverIP/releases/latest) for the **ESP32-S3 N16R8 with 16 MB flash**. Extract the ZIP before running the scripts below.
 
 ### macOS / Linux
 ```shell
@@ -84,7 +85,7 @@ Double-click `flash\flash_windows.bat` (or run `flash\flash_windows.bat COM3`).
 
 ### 单文件烧录 / Merged Single-Image Flash (`0x0`)
 ```shell
-esptool --chip esp32s3 --port <PORT> --baud 230400 write-flash -z 0x0 flash/esp32s3_smsoverip_merged.bin
+esptool --chip esp32s3 --port <PORT> --baud 230400 write-flash -z 0x0 esp32s3_smsoverip_merged.bin
 ```
 
 | 文件 / File | 地址 / Offset |
@@ -93,12 +94,18 @@ esptool --chip esp32s3 --port <PORT> --baud 230400 write-flash -z 0x0 flash/esp3
 | `flash/partitions.bin` | `0x8000` |
 | `flash/boot_app0.bin` | `0xe000` |
 | `flash/firmware.bin` | `0x10000` |
-| `flash/esp32s3_smsoverip_merged.bin` | `0x0000` (单文件合并镜像 / single merged image) |
+| `esp32s3_smsoverip_merged.bin` | `0x0000` (单文件合并镜像 / single merged image) |
 
 > 刷机后首次启动若无已保存 Wi-Fi 凭据，会自动开启 SoftAP **`ESP32-SMSoverIP`**，访问 `http://192.168.4.1/`。若已连接路由器，请在路由器后台查看分配的 IP 并访问 `http://<ESP32_IP>/`。  
 > If no Wi-Fi credentials are stored in NVS, the board starts SoftAP **`ESP32-SMSoverIP`** at `http://192.168.4.1/`. Otherwise open `http://<ESP32_IP>/`.
 
 ---
+
+## SIP IMEI
+
+Open **Operators → IMEI SIP del dispositivo** in the web panel and enter your device's 15-digit IMEI. Click **Salva IMEI** and restart VoWiFi to use it on the next IMS registration. The ESP32 stores the value in its local NVS configuration and uses it across carrier profiles.
+
+An empty field removes the stored IMEI and omits the IMEI-based `+sip.instance` parameter. The firmware formats configured values as an [RFC 7254 IMEI URN](https://www.rfc-editor.org/rfc/rfc7254.html).
 
 ## 编译与烧录 / Build & Flash
 

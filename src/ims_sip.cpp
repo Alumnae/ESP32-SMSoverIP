@@ -4,11 +4,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <Preferences.h>
 
 #include "esp_system.h"
 #include "mbedtls/md.h"
 
 namespace {
+
+bool validSipImei(const char *imei) {
+    return strlen(imei) == 15 && strspn(imei, "0123456789") == 15;
+}
 
 void bytesToLowerHex(const uint8_t *in, size_t len, char *out) {
     static const char *kHex = "0123456789abcdef";
@@ -33,6 +38,23 @@ bool hashHex(mbedtls_md_type_t type, const uint8_t *data, size_t len, char *outH
 } // namespace
 
 ImsSipClient::ImsSipClient(SmsCallback cb) : _cb(cb) {}
+
+void ImsSipClient::loadSipImei() {
+    Preferences prefs;
+    if (!prefs.begin("ims", true)) return;
+    const String imei = prefs.getString("sip_imei", "");
+    if (validSipImei(imei.c_str())) memcpy(_sipImei, imei.c_str(), sizeof(_sipImei));
+}
+
+bool ImsSipClient::saveSipImei(const char *imei) {
+    if (*imei && !validSipImei(imei)) return false;
+    Preferences prefs;
+    if (!prefs.begin("ims")) return false;
+    const bool saved = *imei ? prefs.putString("sip_imei", imei) > 0
+                             : (!prefs.isKey("sip_imei") || prefs.remove("sip_imei"));
+    if (saved) snprintf(_sipImei, sizeof(_sipImei), "%s", imei);
+    return saved;
+}
 
 void ImsSipClient::setCarrierProfile(const CarrierProfile &profile) {
     // Restrict config-file tokens so profile text cannot inject SIP headers.
@@ -276,6 +298,12 @@ size_t ImsSipClient::buildRegister(const SimIdentity &id, const char *localIp,
                  secVerifyPart);
     }
 
+    char sipInstance[64] = {};
+    if (_sipImei[0]) {
+        // RFC 7254 uses a zero spare digit in the URN.
+        snprintf(sipInstance, sizeof(sipInstance), ";+sip.instance=\"<urn:gsma:imei:%.8s-%.6s-0>\"",
+                 _sipImei, _sipImei + 8);
+    }
     int n = snprintf(out, outMax,
                      "REGISTER sip:%s SIP/2.0\r\n"
                      "v: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08lx\r\n"
@@ -285,7 +313,7 @@ size_t ImsSipClient::buildRegister(const SimIdentity &id, const char *localIp,
                      "i: %s\r\n"
                      "CSeq: %lu REGISTER\r\n"
                      "%s"
-                     "m: <sip:%s@%s:5060>;+sip.instance=\"<urn:gsma:imei:35391510-000001-0>\";+g.3gpp.smsip;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\"\r\n"
+                     "m: <sip:%s@%s:5060>%s;+g.3gpp.smsip;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\"\r\n"
                      "Expires: 3600\r\n"
                      "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=%s\r\n"
                      "%s"
@@ -302,6 +330,7 @@ size_t ImsSipClient::buildRegister(const SimIdentity &id, const char *localIp,
                      secHdrs,
                      id.imsi,
                      localIp ? localIp : "0.0.0.0",
+                     sipInstance,
                      _paniNodeId,
                      authHdr);
     return (n > 0 && static_cast<size_t>(n) < outMax) ? static_cast<size_t>(n) : 0;
