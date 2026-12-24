@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static constexpr size_t CARRIER_PROFILES_MAX = 16;
+static constexpr size_t CARRIER_PROFILES_MAX = 128;
 
 struct CarrierProfile {
     char mcc[4] = {0};
@@ -19,6 +19,12 @@ struct CarrierProfile {
     bool useInitialContact = true;
     uint16_t pcscfAttrType = 20; // 20 (RFC 8598) or 16384 (legacy 3GPP)
     char pcscfOverride[32] = {0};
+    // IMS/SIP operator-specific settings; stored in /carriers.tsv after legacy columns.
+    char paniNodeId[13] = "001122334455";
+    char securityClientAlg[24] = "hmac-sha-1-96";
+    char securityClientEalg[24] = "aes-cbc";
+    bool secAgreeOnInitialRegister = false; // false = auto-negotiate if challenged with 421
+    char smsTargetUri[96] = {0}; // Empty derives the SIP SMSC URI from the SIM SMSC number.
 };
 
 class CarrierProfileManager {
@@ -27,6 +33,8 @@ public:
 
     // Find profile by MCC/MNC; returns default 3GPP profile if none stored.
     CarrierProfile resolve(const char *mcc, const char *mnc) const;
+    // Return the existing/bundled profile, or save a generic profile for a new SIM PLMN.
+    CarrierProfile resolveOrCreate(const char *mcc, const char *mnc);
 
     bool upsert(const CarrierProfile &p);
     bool remove(const char *mcc, const char *mnc);
@@ -40,7 +48,7 @@ private:
     CarrierProfile _items[CARRIER_PROFILES_MAX];
     static constexpr const char *kPath = "/carriers.tsv";
 
-    void seedDefaultsIfEmpty();
+    void seedKnownCatalog();
     bool load();
     bool save() const;
     static bool mncMatches(const char *a, const char *b);

@@ -34,6 +34,50 @@ bool hashHex(mbedtls_md_type_t type, const uint8_t *data, size_t len, char *outH
 
 ImsSipClient::ImsSipClient(SmsCallback cb) : _cb(cb) {}
 
+void ImsSipClient::setCarrierProfile(const CarrierProfile &profile) {
+    // Restrict config-file tokens so profile text cannot inject SIP headers.
+    auto copyToken = [](char *dst, size_t cap, const char *src, const char *fallback) {
+        size_t n = 0;
+        if (src) for (; src[n] && n + 1 < cap; ++n) {
+            char c = src[n];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-')) break;
+            dst[n] = c;
+        }
+        dst[n] = '\0';
+        if (n == 0) snprintf(dst, cap, "%s", fallback);
+    };
+    size_t n = 0;
+    for (; profile.paniNodeId[n] && n < 12; ++n) {
+        char c = profile.paniNodeId[n];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) break;
+        _paniNodeId[n] = c;
+    }
+    _paniNodeId[n] = '\0';
+    if (n != 12) snprintf(_paniNodeId, sizeof(_paniNodeId), "001122334455");
+    copyToken(_securityClientAlg, sizeof(_securityClientAlg), profile.securityClientAlg, "hmac-sha-1-96");
+    copyToken(_securityClientEalg, sizeof(_securityClientEalg), profile.securityClientEalg, "aes-cbc");
+    bool safeUri = strncasecmp(profile.smsTargetUri, "sip:", 4) == 0 ||
+                   strncasecmp(profile.smsTargetUri, "sips:", 5) == 0 ||
+                   strncasecmp(profile.smsTargetUri, "tel:", 4) == 0;
+    size_t uriLen = safeUri ? strnlen(profile.smsTargetUri, sizeof(profile.smsTargetUri)) : 0;
+    for (size_t i = 0; i < uriLen; ++i) {
+        char c = profile.smsTargetUri[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || strchr("+@.:;=_-", c))) {
+            uriLen = 0;
+            break;
+        }
+    }
+    if (uriLen > 0 && uriLen < sizeof(_smsTargetUri)) {
+        memcpy(_smsTargetUri, profile.smsTargetUri, uriLen);
+        _smsTargetUri[uriLen] = '\0';
+    } else {
+        _smsTargetUri[0] = '\0';
+    }
+    _useSecAgree = profile.secAgreeOnInitialRegister;
+}
+
 void ImsSipClient::ensureCallId(const char *localIp) {
     if (_callId[0] != '\0') return;
     uint32_t r = esp_random();
@@ -205,23 +249,48 @@ size_t ImsSipClient::buildRegister(const SimIdentity &id, const char *localIp,
                      impu + 4, auth->realm, auth->nonce, id.imsDomain,
                      authResponseHex ? authResponseHex : "", alg, opaquePart);
         }
+    } else if (_useSecAgree) {
+        // 3GPP TS 24.229 §5.1.1.2.1: initial REGISTER carries empty Digest Authorization with IMPI.
+        snprintf(authHdr, sizeof(authHdr),
+                 "Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"\", "
+                 "uri=\"sip:%s\", response=\"\", algorithm=AKAv1-MD5\r\n",
+                 impu + 4, id.imsDomain, id.imsDomain);
+    }
+
+    char secHdrs[720] = {0};
+    if (_useSecAgree) {
+        char secVerifyPart[420] = {0};
+        if (_securityVerify[0] != '\0') {
+            snprintf(secVerifyPart, sizeof(secVerifyPart), "Security-Verify: %s\r\n", _securityVerify);
+        }
+        snprintf(secHdrs, sizeof(secHdrs),
+                 "Require: sec-agree\r\n"
+                 "Proxy-Require: sec-agree\r\n"
+                 "Supported: path, sec-agree\r\n"
+                 "Security-Client: ipsec-3gpp;prot=esp;mod=trans;alg=%s;ealg=%s;spi-c=%lu;spi-s=%lu;port-c=%u;port-s=%u\r\n"
+                 "%s",
+                 _securityClientAlg, _securityClientEalg,
+                 static_cast<unsigned long>(_gmSpiC),
+                 static_cast<unsigned long>(_gmSpiS),
+                 _gmPortC, _gmPortS,
+                 secVerifyPart);
     }
 
     int n = snprintf(out, outMax,
                      "REGISTER sip:%s SIP/2.0\r\n"
-                     "Via: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08lx;rport\r\n"
+                     "v: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08lx\r\n"
                      "Max-Forwards: 70\r\n"
-                     "From: <%s>;tag=%08lx\r\n"
-                     "To: <%s>\r\n"
-                     "Call-ID: %s\r\n"
+                     "f: <%s>;tag=%08lx\r\n"
+                     "t: <%s>\r\n"
+                     "i: %s\r\n"
                      "CSeq: %lu REGISTER\r\n"
-                     "Contact: <sip:%s@%s:5060>;+g.3gpp.smsip;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\";audio\r\n"
-                     "Expires: 3600\r\n"
-                     "P-Visited-Network-ID: \"%s\"\r\n"
-                     "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=ffffffffffff\r\n"
                      "%s"
-                     "User-Agent: ESP32-SMSoverIP/0.2\r\n"
-                     "Content-Length: 0\r\n\r\n",
+                     "m: <sip:%s@%s:5060>;+sip.instance=\"<urn:gsma:imei:35391510-000001-0>\";+g.3gpp.smsip;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\"\r\n"
+                     "Expires: 3600\r\n"
+                     "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=%s\r\n"
+                     "%s"
+                     "User-Agent: iPhone14,5\r\n"
+                     "l: 0\r\n\r\n",
                      id.imsDomain,
                      localIp ? localIp : "0.0.0.0",
                      static_cast<unsigned long>(branch),
@@ -230,9 +299,10 @@ size_t ImsSipClient::buildRegister(const SimIdentity &id, const char *localIp,
                      impu,
                      _callId,
                      static_cast<unsigned long>(cseq),
+                     secHdrs,
                      id.imsi,
                      localIp ? localIp : "0.0.0.0",
-                     id.imsDomain,
+                     _paniNodeId,
                      authHdr);
     return (n > 0 && static_cast<size_t>(n) < outMax) ? static_cast<size_t>(n) : 0;
 }
@@ -250,40 +320,61 @@ size_t ImsSipClient::buildSmsMessage(const SimIdentity &id, const char *localIp,
         snprintf(routeHdr, sizeof(routeHdr), "Route: %s\r\n", _serviceRoute);
     }
 
-    char smscClean[32] = {0};
-    if (id.smsc[0] != '\0') {
-        const char *s = id.smsc;
-        if (s[0] == '+') s++;
-        snprintf(smscClean, sizeof(smscClean), "+%s", s);
+    char smsTarget[128] = {0};
+    if (_smsTargetUri[0]) snprintf(smsTarget, sizeof(smsTarget), "%s", _smsTargetUri);
+    else if (id.smsc[0]) {
+        const char *serviceCentre = id.smsc;
+        if (serviceCentre[0] == '0' && serviceCentre[1] == '0') {
+            snprintf(smsTarget, sizeof(smsTarget), "sip:+%s@%s;user=phone", serviceCentre + 2, id.imsDomain);
+        } else {
+            snprintf(smsTarget, sizeof(smsTarget), "sip:%s@%s;user=phone", serviceCentre, id.imsDomain);
+        }
+    } else {
+        snprintf(smsTarget, sizeof(smsTarget), "sip:smsc@%s", id.imsDomain);
     }
 
-    char header[896];
+    char secHdrs[480] = {0};
+    // A protected dialog request can claim sec-agree only after the P-CSCF
+    // supplied a Security-Server offer and we retained it as Security-Verify.
+    // Match the reference SMS runtime, which gates all three headers on this.
+    if (_useSecAgree && _securityVerify[0] != '\0') {
+        snprintf(secHdrs, sizeof(secHdrs),
+                 "Require: sec-agree\r\n"
+                 "Proxy-Require: sec-agree\r\n"
+                 "Security-Verify: %s\r\n",
+                 _securityVerify);
+    }
+
+    char header[1024];
     int hLen = snprintf(header, sizeof(header),
-                        "MESSAGE sip:%s SIP/2.0\r\n"
+                        "MESSAGE %s SIP/2.0\r\n"
                         "Via: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08lx;rport\r\n"
                         "Max-Forwards: 70\r\n"
                         "%s"
                         "From: <sip:%s@%s>;tag=%08lx\r\n"
-                        "To: <sip:%s@%s>\r\n"
+                        "To: <%s>\r\n"
                         "Call-ID: sms-%08lx@%s\r\n"
                         "CSeq: %lu MESSAGE\r\n"
                         "P-Preferred-Identity: <sip:%s@%s>\r\n"
-                        "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=ffffffffffff\r\n"
+                        "%s"
+                        "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=%s\r\n"
                         "Accept-Contact: *;+g.3gpp.smsip;require;explicit\r\n"
                         "Request-Disposition: no-fork\r\n"
                         "Content-Transfer-Encoding: binary\r\n"
                         "Content-Type: application/vnd.3gpp.sms\r\n"
                         "Content-Length: %u\r\n\r\n",
-                        id.imsDomain,
+                        smsTarget,
                         localIp ? localIp : "0.0.0.0",
                         static_cast<unsigned long>(branch),
                         routeHdr,
                         id.imsi, id.imsDomain,
                         static_cast<unsigned long>(_fromTag),
-                        smscClean[0] ? smscClean : id.imsi, id.imsDomain,
+                        smsTarget,
                         static_cast<unsigned long>(branch), localIp ? localIp : "esp32",
                         static_cast<unsigned long>(cseq),
                         id.imsi, id.imsDomain,
+                        secHdrs,
+                        _paniNodeId,
                         static_cast<unsigned>(rpDataLen));
 
     if (hLen <= 0 || static_cast<size_t>(hLen) + rpDataLen > outMax) return 0;
@@ -319,6 +410,7 @@ void ImsSipClient::handleSipResponse(const char *msg, SipAuthChallenge &challeng
         Serial.printf("[IMS] REGISTER 200 OK (msisdn=%s)\n", _msisdn);
     } else if (strstr(msg, "SIP/2.0 401") == msg) {
         _registered = false;
+        extractHeaderValue(msg, "Security-Server", _securityVerify, sizeof(_securityVerify));
         char wwwAuth[320];
         if (extractHeaderValue(msg, "WWW-Authenticate", wwwAuth, sizeof(wwwAuth))) {
             extractQuotedParam(wwwAuth, "realm", challengeOut.realm, sizeof(challengeOut.realm));
@@ -585,7 +677,7 @@ size_t ImsSipClient::buildInvite(const SimIdentity &id, const char *localIp, con
     char routeHdr[160] = {0};
     if (_serviceRoute[0] != '\0') snprintf(routeHdr, sizeof(routeHdr), "Route: %s\r\n", _serviceRoute);
 
-    char sdp[512];
+    char sdp[448];
     int sdpLen = snprintf(sdp, sizeof(sdp),
                           "v=0\r\n"
                           "o=- 1 1 IN IP4 %s\r\n"
@@ -593,49 +685,49 @@ size_t ImsSipClient::buildInvite(const SimIdentity &id, const char *localIp, con
                           "c=IN IP4 %s\r\n"
                           "b=AS:49\r\n"
                           "t=0 0\r\n"
-                          "m=audio 40000 RTP/AVP 104 102 0 8 105 101\r\n"
-                          "b=AS:49\r\n"
-                          "b=RS:0\r\n"
-                          "b=RR:0\r\n"
+                          "m=audio 40000 RTP/AVP 104 102 0 8 101\r\n"
                           "a=rtpmap:104 AMR-WB/16000\r\n"
                           "a=fmtp:104 mode-change-capability=2;max-red=0\r\n"
                           "a=rtpmap:102 AMR/8000\r\n"
                           "a=fmtp:102 mode-change-capability=2;max-red=0\r\n"
                           "a=rtpmap:0 PCMU/8000\r\n"
                           "a=rtpmap:8 PCMA/8000\r\n"
-                          "a=rtpmap:105 telephone-event/16000\r\n"
                           "a=rtpmap:101 telephone-event/8000\r\n"
                           "a=ptime:20\r\n"
-                          "a=maxptime:240\r\n"
                           "a=sendrecv\r\n",
                           ip, ip);
     if (sdpLen <= 0 || static_cast<size_t>(sdpLen) >= sizeof(sdp)) return 0;
 
+    // Compact RFC 3261 header forms keep INVITE safely under double-IPsec (Gm+SWu) MTU.
     int n = snprintf(out, outMax,
                      "INVITE sip:%s@%s;user=phone SIP/2.0\r\n"
-                     "Via: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08lx;rport\r\n"
+                     "v: SIP/2.0/UDP %s:5060;branch=z9hG4bK%08lx\r\n"
                      "Max-Forwards: 70\r\n"
                      "%s"
-                     "From: <sip:%s@%s>;tag=%08lx\r\n"
-                     "To: <sip:%s@%s;user=phone>\r\n"
-                     "Call-ID: %s\r\n"
+                     "f: <sip:%s@%s>;tag=%08lx\r\n"
+                     "t: <sip:%s@%s;user=phone>\r\n"
+                     "i: %s\r\n"
                      "CSeq: %lu INVITE\r\n"
-                     "Contact: <sip:%s@%s:5060>;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\";audio\r\n"
+                     "m: <sip:%s@%s:5060>;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\";audio\r\n"
                      "P-Preferred-Identity: <sip:%s@%s>\r\n"
                      "P-Preferred-Service: urn:urn-7:3gpp-service.ims.icsi.mmtel\r\n"
                      "Accept-Contact: *;+g.3gpp.icsi-ref=\"urn%%3Aurn-7%%3A3gpp-service.ims.icsi.mmtel\"\r\n"
-                     "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=ffffffffffff\r\n"
-                     "Content-Type: application/sdp\r\n"
-                     "Content-Length: %d\r\n\r\n%s",
+                     "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=%s\r\n"
+                     "%s%s"
+                     "c: application/sdp\r\n"
+                     "l: %d\r\n\r\n%s",
                      numClean, id.imsDomain,
                      ip, static_cast<unsigned long>(branch),
                      routeHdr,
-                     id.imsi, id.imsDomain, static_cast<unsigned long>(fromTagOut),
+                     _msisdn[0] ? _msisdn : id.imsi, id.imsDomain, static_cast<unsigned long>(fromTagOut),
                      numClean, id.imsDomain,
                      cid,
                      static_cast<unsigned long>(cseqOut),
                      id.imsi, ip,
-                     id.imsi, id.imsDomain,
+                     _msisdn[0] ? _msisdn : id.imsi, id.imsDomain,
+                     _paniNodeId,
+                     _useSecAgree ? "Require: sec-agree\r\nProxy-Require: sec-agree\r\n" : "",
+                     (_useSecAgree && _securityVerify[0]) ? (String("Security-Verify: ") + _securityVerify + "\r\n").c_str() : "",
                      sdpLen, sdp);
     return (n > 0 && static_cast<size_t>(n) < outMax) ? static_cast<size_t>(n) : 0;
 }

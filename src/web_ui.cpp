@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "config.h"
 #include "telegram_bot.h"
 
 extern TelegramBot &appTelegram();
@@ -22,6 +23,13 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); padding:16px; }
   .wrap { max-width:960px; margin:0 auto; }
+  .app-layout { display:grid; grid-template-columns:minmax(0,3fr) minmax(0,7fr); gap:14px; align-items:start; }
+  .page-stage { min-width:0; }
+  .side-nav { position:sticky; top:12px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:8px; }
+  .nav-button { display:block; width:100%; text-align:left; background:transparent; color:var(--mut); margin:2px 0; }
+  .nav-button.active { background:#075985; color:#fff; }
+  .page-view { display:none; }
+  .page-view.active { display:block; }
   h1 { margin:0 0 4px; font-size:20px; display:flex; align-items:center; gap:8px; }
   .sub { color:var(--mut); font-size:13px; margin-bottom:16px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }
@@ -46,6 +54,14 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
   input[type=text] { width:100%; padding:9px 10px; border-radius:8px; border:1px solid var(--border); background:#0b1220; color:var(--fg); font-family:ui-monospace,monospace; font-size:13px; }
   pre { background:#0b1220; border:1px solid var(--border); border-radius:8px; padding:10px; font-size:12px; overflow:auto; margin:10px 0 0; }
   #toast { position:fixed; bottom:16px; right:16px; background:#0284c7; color:#fff; padding:10px 14px; border-radius:8px; font-size:13px; display:none; max-width:340px; }
+  .fw-footer { color:var(--mut); text-align:center; font-size:11px; padding:14px 0 4px; }
+  @media(max-width:720px) {
+    body { padding:10px; }
+    .app-layout { grid-template-columns:minmax(0,3fr) minmax(0,7fr); gap:8px; }
+    .side-nav { position:static; padding:5px; }
+    .nav-button { padding:7px 5px; font-size:11px; }
+    .card { padding:10px; }
+  }
 </style>
 </head>
 <body>
@@ -64,7 +80,18 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </select>
   </div>
 
-  <div class="card">
+  <div class="app-layout">
+  <nav class="side-nav" aria-label="Sezioni">
+    <button type="button" class="nav-button active" data-page="status" data-i18n="sim_status">Stato SIM</button>
+    <button type="button" class="nav-button" data-page="profiles" data-i18n="profiles_title">Profili SIM</button>
+    <button type="button" class="nav-button" data-page="sms" data-i18n="sms_title">VoWiFi / SMS</button>
+    <button type="button" class="nav-button" data-page="calls" data-i18n="calls_title">Chiamate</button>
+    <button type="button" class="nav-button" data-page="telegram" data-i18n="tg_title">Telegram</button>
+    <button type="button" class="nav-button" data-page="carriers" data-i18n="carriers_title">Operatori</button>
+    <button type="button" class="nav-button" data-page="apdu" data-i18n="apdu_title">APDU</button>
+  </nav>
+  <main class="page-stage">
+  <div id="page-status" class="card page-view active">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <strong data-i18n="sim_status">Stato eUICC &amp; SIM attiva</strong>
       <div style="display:flex;gap:8px">
@@ -75,7 +102,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     <div class="grid" style="margin-top:12px" id="statusGrid"></div>
   </div>
 
-  <div class="card">
+  <div id="page-profiles" class="card page-view">
     <strong data-i18n="profiles_title">Profili installati</strong>
     <div id="profError" style="color:#f87171;font-size:12px;margin-top:6px"></div>
     <div style="overflow-x:auto">
@@ -86,7 +113,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
 
-  <div class="card">
+  <div id="page-sms" class="card page-view">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <strong data-i18n="sms_title">VoWiFi / SMS over IP</strong>
       <div style="display:flex;gap:8px">
@@ -95,6 +122,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
         <button class="sec sm" onclick="loadSms();loadStatus();" data-i18n="btn_refresh">Aggiorna</button>
       </div>
     </div>
+    <div id="smsError" role="alert" style="color:#f87171;font-size:12px;margin-top:8px"></div>
     <div class="grid" style="margin-top:12px" id="smsGrid"></div>
     <div class="row">
       <input type="text" id="epdgOverride" data-i18n-ph="ph_epdg" placeholder="ePDG FQDN override (opzionale)">
@@ -126,7 +154,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
 
-  <div class="card">
+  <div id="page-calls" class="card page-view">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <strong data-i18n="calls_title">Chiamate VoWiFi (auto-risposta 5s / dialer auto-BYE)</strong>
       <span class="badge off" id="callStateBadge">IDLE</span>
@@ -145,7 +173,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
 
-  <div class="card">
+  <div id="page-telegram" class="card page-view">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <strong data-i18n="tg_title">Routing Bot Telegram (API / QR)</strong>
       <span class="badge off" id="tgBadge">OFF</span>
@@ -170,7 +198,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     <div id="tgErr" style="color:#f87171;font-size:12px;margin-top:6px"></div>
   </div>
 
-  <div class="card">
+  <div id="page-carriers" class="card page-view">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <strong data-i18n="carriers_title">Profili operatore (LittleFS, nessun reflash)</strong>
       <button class="sec sm" onclick="loadCarriers()" data-i18n="btn_reload">Ricarica</button>
@@ -182,20 +210,25 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <input type="text" id="cpApn" data-i18n-ph="ph_cp_apn" placeholder="APN (ims)" value="ims" style="max-width:100px">
       <input type="text" id="cpPort" placeholder="500/4500" value="500" style="max-width:90px">
       <input type="text" id="cpPcscf" placeholder="P-CSCF attr (20/16384)" value="20" style="max-width:110px">
+      <input type="text" id="cpPani" placeholder="PANI node ID (12 hex)" value="001122334455" style="max-width:150px">
+      <input type="text" id="cpSecAlg" placeholder="IPsec auth alg" value="hmac-sha-1-96" style="max-width:140px">
+      <input type="text" id="cpSecEalg" placeholder="IPsec enc alg" value="aes-cbc" style="max-width:100px">
+      <input type="text" id="cpSmsTarget" placeholder="SMS SIP target (optional)" style="max-width:190px">
       <label style="font-size:12px"><input type="checkbox" id="cpCert" checked> CERTREQ</label>
       <label style="font-size:12px"><input type="checkbox" id="cpEap" checked> EAP_ONLY</label>
       <label style="font-size:12px"><input type="checkbox" id="cpInit" checked> INIT_CNT</label>
+      <label style="font-size:12px"><input type="checkbox" id="cpSecAgree"> SEC_AGREE initially</label>
       <button class="ok sm" onclick="saveCarrier()" data-i18n="btn_save_prof">Salva profilo</button>
     </div>
     <div style="overflow-x:auto;margin-top:8px">
       <table>
-        <thead><tr><th data-i18n="th_plmn">PLMN</th><th data-i18n="th_name">Nome</th><th data-i18n="th_apn_port">APN / Porta</th><th data-i18n="th_flags">Flag</th><th></th></tr></thead>
+        <thead><tr><th data-i18n="th_plmn">PLMN</th><th data-i18n="th_name">Nome</th><th data-i18n="th_apn_port">APN / Porta</th><th data-i18n="th_flags">Flag</th><th>SMS SIP target</th><th></th></tr></thead>
         <tbody id="carrierBody"></tbody>
       </table>
     </div>
   </div>
 
-  <div class="card">
+  <div id="page-apdu" class="card page-view">
     <strong data-i18n="apdu_title">Console APDU (ISO 7816-3 T=0)</strong>
     <div class="row">
       <input type="text" id="apduIn" value="00 A4 04 00 10 A0 00 00 05 59 10 10 FF FF FF FF 89 00 00 01 00" placeholder="HEX APDU">
@@ -203,7 +236,10 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
     <pre id="apduOut" data-i18n="apdu_ready">Pronto.</pre>
   </div>
+  </main>
+  </div>
 </div>
+<footer class="fw-footer">ESP32-SMSoverIP · Firmware v)HTML" FIRMWARE_VERSION R"HTML(</footer>
 <div id="toast"></div>
 <script>
 function toast(msg, bad) {
@@ -214,6 +250,15 @@ function toast(msg, bad) {
   clearTimeout(window._tt);
   window._tt = setTimeout(() => t.style.display = 'none', 3200);
 }
+function showPage(name) {
+  if (!document.getElementById('page-' + name)) name = 'status';
+  document.querySelectorAll('.page-view').forEach(el => el.classList.toggle('active', el.id === 'page-' + name));
+  document.querySelectorAll('.nav-button').forEach(el => el.classList.toggle('active', el.dataset.page === name));
+  localStorage.setItem('activePanel', name);
+  if (name === 'profiles') loadProfiles();
+  if (name === 'sms') loadSms();
+}
+document.querySelectorAll('.nav-button').forEach(el => el.addEventListener('click', () => showPage(el.dataset.page)));
 function kv(k, v) {
   return `<div class="kv"><div class="k">${k}</div><div class="v">${v || '-'}</div></div>`;
 }
@@ -235,10 +280,15 @@ async function loadStatus() {
   ].join('');
 }
 async function loadProfiles() {
-  const r = await fetch('/api/profiles');
-  const d = await r.json();
-  document.getElementById('profError').textContent = d.error || '';
   const body = document.getElementById('profBody');
+  const error = document.getElementById('profError');
+  body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Lettura eUICC in corso…</td></tr>';
+  error.textContent = '';
+  try {
+  const r = await fetch('/api/profiles', { signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const d = await r.json();
+  error.textContent = d.error || '';
   if (!d.profiles || d.profiles.length === 0) {
     body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Nessun profilo trovato.</td></tr>';
     return;
@@ -261,6 +311,10 @@ async function loadProfiles() {
       </td>
     </tr>`;
   }).join('');
+  } catch (e) {
+    body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Lettura eUICC non riuscita.</td></tr>';
+    error.textContent = `Errore caricamento LPA: ${e.message || e}`;
+  }
 }
 async function act(url, params, confirmMsg) {
   if (confirmMsg && !confirm(confirmMsg)) return;
@@ -287,7 +341,11 @@ async function sendApdu() {
   document.getElementById('apduOut').textContent = JSON.stringify(d, null, 2);
 }
 async function loadSms() {
+  const errorEl = document.getElementById('smsError');
+  if (errorEl) errorEl.textContent = '';
+  try {
   const r = await fetch('/api/sms');
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const d = await r.json();
   document.getElementById('smsGrid').innerHTML = [
     kv(t('k_swu'), d.swuState),
@@ -321,6 +379,11 @@ async function loadSms() {
         <td><button class="bad sm" onclick="deleteSms(${m.id})">✕</button></td>
       </tr>`;
     }).join('');
+  }
+  } catch (e) {
+    if (errorEl) errorEl.textContent = `Errore caricamento SMS: ${e.message || e}`;
+    const body = document.getElementById('smsBody');
+    if (body) body.innerHTML = '<tr><td colspan="5" style="color:#f87171">Impossibile caricare l’archivio SMS.</td></tr>';
   }
 }
 async function deleteSms(id) {
@@ -397,6 +460,7 @@ async function loadCarriers() {
       <td>${c.name}</td>
       <td class="mono">${c.apn} :${c.initPort} (P${c.pcscfAttrType})</td>
       <td class="mono">${c.useCertReq?'C':'-'}${c.useEapOnly?'E':'-'}${c.useInitialContact?'I':'-'}</td>
+      <td class="mono">${c.smsTargetUri || 'SMSC-derived'}</td>
       <td><button class="bad sm" onclick="delCarrier('${c.mcc}','${c.mnc}')">✕</button></td>
     </tr>`
   ).join('');
@@ -409,6 +473,11 @@ async function saveCarrier() {
     apn: document.getElementById('cpApn').value.trim() || 'ims',
     initPort: document.getElementById('cpPort').value.trim() || '500',
     pcscfAttrType: document.getElementById('cpPcscf').value.trim() || '20',
+    paniNodeId: document.getElementById('cpPani').value.trim() || '001122334455',
+    securityClientAlg: document.getElementById('cpSecAlg').value.trim() || 'hmac-sha-1-96',
+    securityClientEalg: document.getElementById('cpSecEalg').value.trim() || 'aes-cbc',
+    secAgreeOnInitialRegister: document.getElementById('cpSecAgree').checked ? '1' : '0',
+    smsTargetUri: document.getElementById('cpSmsTarget').value.trim(),
     useCertReq: document.getElementById('cpCert').checked ? '1' : '0',
     useEapOnly: document.getElementById('cpEap').checked ? '1' : '0',
     useInitialContact: document.getElementById('cpInit').checked ? '1' : '0',
@@ -623,14 +692,10 @@ async function testTg() {
   await loadTg();
 }
 async function refreshAll() {
-  await loadStatus();
-  await loadProfiles();
-  await loadSms();
-  await loadCalls();
-  await loadCarriers();
-  await loadTg();
+  await Promise.allSettled([loadStatus(), loadSms(), loadCalls(), loadCarriers(), loadTg()]);
 }
 setLang(localStorage.getItem('lang') || 'it');
+showPage(localStorage.getItem('activePanel') || 'status');
 refreshAll();
 setInterval(() => { loadSms(); loadCalls(); }, 3000);
 </script>
@@ -992,7 +1057,9 @@ void WebUiServer::handleApiSms() {
 void WebUiServer::handleApiVowifiStart() {
     String epdg = _server.arg("epdg");
     uint16_t port = static_cast<uint16_t>(_server.arg("port").toInt());
-    CarrierProfile prof = _carriers.resolve(_id.mcc, _id.mnc);
+    _sim.loadIdentity(_id); // Refresh SIM PLMN on every start to select/create this device's profile.
+    CarrierProfile prof = _carriers.resolveOrCreate(_id.mcc, _id.mnc);
+    _ims.setCarrierProfile(prof);
     if (port != 4500 && port != 500) port = prof.initPort;
     bool ok = _swu.start(_id, epdg.length() > 0 ? epdg.c_str() : nullptr, port, &prof);
     String json = "{\"ok\":" + String(ok ? "true" : "false") +
@@ -1044,7 +1111,8 @@ void WebUiServer::handleApiSmsSend() {
         String innerStr = _swu.innerIp().toString();
         size_t sipLen = _ims.buildSmsMessage(_id, innerStr.c_str(), rpdu, rpLen, sipMsg, sizeof(sipMsg));
         if (sipLen > 0) {
-            sentOverIms = _swu.sendEspInnerUdp(_swu.pcscfIp(), 5060, 5060, sipMsg, sipLen);
+            extern bool appSendSipPayload(const uint8_t *payload, size_t len);
+            sentOverIms = appSendSipPayload(sipMsg, sipLen);
             if (sentOverIms) _swu.appendDiag("SIP TX MESSAGE (SMS MO)");
         }
     }
@@ -1087,7 +1155,12 @@ void WebUiServer::handleApiCarriers() {
                 ",\"useEapOnly\":" + String(c.useEapOnly ? "true" : "false") +
                 ",\"useInitialContact\":" + String(c.useInitialContact ? "true" : "false") +
                 ",\"pcscfAttrType\":" + String(c.pcscfAttrType) +
-                ",\"pcscfOverride\":\"" + jsonEscape(c.pcscfOverride) + "\"}";
+                ",\"pcscfOverride\":\"" + jsonEscape(c.pcscfOverride) +
+                "\",\"paniNodeId\":\"" + jsonEscape(c.paniNodeId) +
+                "\",\"securityClientAlg\":\"" + jsonEscape(c.securityClientAlg) +
+                "\",\"securityClientEalg\":\"" + jsonEscape(c.securityClientEalg) +
+                "\",\"secAgreeOnInitialRegister\":" + String(c.secAgreeOnInitialRegister ? "true" : "false") +
+                ",\"smsTargetUri\":\"" + jsonEscape(c.smsTargetUri) + "\"}";
     }
     json += "]}";
     _server.send(200, "application/json", json);
@@ -1095,6 +1168,12 @@ void WebUiServer::handleApiCarriers() {
 
 void WebUiServer::handleApiCarriersSave() {
     CarrierProfile p;
+    snprintf(p.mcc, sizeof(p.mcc), "%s", _server.arg("mcc").c_str());
+    snprintf(p.mnc, sizeof(p.mnc), "%s", _server.arg("mnc").c_str());
+    // Start from an existing profile so fields without controls in the form
+    // (ePDG/IMS overrides and P-CSCF address) survive an SMS target update.
+    CarrierProfile existing = _carriers.resolve(p.mcc, p.mnc);
+    if (existing.name[0] && strncmp(existing.name, "Generic ", 8) != 0) p = existing;
     snprintf(p.mcc, sizeof(p.mcc), "%s", _server.arg("mcc").c_str());
     snprintf(p.mnc, sizeof(p.mnc), "%s", _server.arg("mnc").c_str());
     snprintf(p.name, sizeof(p.name), "%s", _server.arg("name").c_str());
@@ -1107,7 +1186,14 @@ void WebUiServer::handleApiCarriersSave() {
     p.useEapOnly = (_server.arg("useEapOnly") == "1" || _server.arg("useEapOnly") == "true");
     p.useInitialContact = (_server.arg("useInitialContact") == "1" || _server.arg("useInitialContact") == "true");
     p.pcscfAttrType = (_server.arg("pcscfAttrType").toInt() == 16384) ? 16384 : 20;
-    snprintf(p.pcscfOverride, sizeof(p.pcscfOverride), "%s", _server.arg("pcscfOverride").c_str());
+    if (_server.hasArg("pcscfOverride")) {
+        snprintf(p.pcscfOverride, sizeof(p.pcscfOverride), "%s", _server.arg("pcscfOverride").c_str());
+    }
+    snprintf(p.paniNodeId, sizeof(p.paniNodeId), "%s", _server.arg("paniNodeId").c_str());
+    snprintf(p.securityClientAlg, sizeof(p.securityClientAlg), "%s", _server.arg("securityClientAlg").c_str());
+    snprintf(p.securityClientEalg, sizeof(p.securityClientEalg), "%s", _server.arg("securityClientEalg").c_str());
+    p.secAgreeOnInitialRegister = (_server.arg("secAgreeOnInitialRegister") == "1" || _server.arg("secAgreeOnInitialRegister") == "true");
+    snprintf(p.smsTargetUri, sizeof(p.smsTargetUri), "%s", _server.arg("smsTargetUri").c_str());
 
     bool ok = _carriers.upsert(p);
     _server.send(ok ? 200 : 400, "application/json",

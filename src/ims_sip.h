@@ -6,6 +6,7 @@
 
 #include "sim_iso7816.h"
 #include "sms_tpdu.h"
+#include "carrier_profiles.h"
 
 struct SipAuthChallenge {
     bool valid = false;
@@ -23,7 +24,14 @@ public:
     ImsSipClient(SmsCallback cb = nullptr);
 
     void setCallback(SmsCallback cb) { _cb = cb; }
+    void setCarrierProfile(const CarrierProfile &profile);
     bool isRegistered() const { return _registered; }
+    void resetRegistration() { _registered = false; _useSecAgree = false; _securityVerify[0] = '\0'; _serviceRoute[0] = '\0'; _callId[0] = '\0'; }
+    void setUseSecAgree(bool on) { _useSecAgree = on; }
+    bool useSecAgree() const { return _useSecAgree; }
+    void setGmClientParams(uint32_t spiC, uint32_t spiS, uint16_t portC, uint16_t portS) {
+        _gmSpiC = spiC; _gmSpiS = spiS; _gmPortC = portC; _gmPortS = portS;
+    }
 
     // RFC 3310 / RFC 7616 IMS Digest AKA (ported from NekokoLPA2 ims_digest.dart).
     // Uses RAW binary RES octets as password; empty password when autsLen > 0.
@@ -86,16 +94,27 @@ public:
                     const char *callId, char *out, size_t outMax);
 
     const char *serviceRoute() const { return _serviceRoute; }
+    const char *securityVerify() const { return _securityVerify; }
     const char *msisdn() const { return _msisdn; }
 
 private:
     SmsCallback _cb = nullptr;
     bool _registered = false;
+    bool _useSecAgree = false;
+    uint32_t _gmSpiC = 123456;
+    uint32_t _gmSpiS = 123457;
+    uint16_t _gmPortC = 31100;
+    uint16_t _gmPortS = 31200;
     uint32_t _cseq = 1;
     uint32_t _fromTag = 0;
     char _callId[48] = {0};
     char _serviceRoute[128] = {0};
+    char _securityVerify[384] = {0};
     char _msisdn[32] = {0};
+    char _paniNodeId[13] = "001122334455";
+    char _securityClientAlg[24] = "hmac-sha-1-96";
+    char _securityClientEalg[24] = "aes-cbc";
+    char _smsTargetUri[96] = {0};
 
     void ensureCallId(const char *localIp);
     static bool extractQuotedParam(const char *hdr, const char *key, char *out, size_t outMax);

@@ -6,6 +6,10 @@
 #include "secrets.h"
 #endif
 
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "0.2.5"
+#endif
+
 // ---- Wi-Fi credentials (override in include/secrets.h) ----
 #ifndef WIFI_SSID
 #define WIFI_SSID ""

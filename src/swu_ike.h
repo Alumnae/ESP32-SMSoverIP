@@ -157,7 +157,7 @@ private:
     uint8_t _spiR[8] = {0};
     uint32_t _msgId = 0;
     uint8_t _ni[16] = {0}; // Matches iPhone 16-byte nonce from spusu_vowifi.pcap
-    uint8_t _nr[64] = {0};
+    uint8_t _nr[256] = {0}; // RFC 7296: nonce 16..256 bytes (some ePDGs send >64B)
     size_t _nrLen = 0;
     uint8_t _dhPriv[32] = {0};
     uint8_t _dhPub[256] = {0};

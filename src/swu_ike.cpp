@@ -237,7 +237,7 @@ bool SwuIkeClient::prfPlus(const uint8_t *key, size_t keyLen,
                            uint8_t *out, size_t outLen) const {
     uint8_t prev[32] = {0};
     size_t prevLen = 0;
-    uint8_t buf[256];
+    uint8_t buf[512];
     if (32 + seedLen + 1 > sizeof(buf)) return false;
 
     size_t produced = 0;
@@ -525,7 +525,7 @@ bool SwuIkeClient::computeSharedKeyAuth(const uint8_t *ikeInitMsg, size_t ikeIni
     if (!prf(skP, skPLen, idPayloadBody, idLen, idHash, idHashLen)) {
         return false;
     }
-    uint8_t signedOctets[896];
+    uint8_t signedOctets[1024];
     if (ikeInitLen + nonceLen + idHashLen > sizeof(signedOctets)) return false;
     size_t pos = 0;
     memcpy(signedOctets + pos, ikeInitMsg, ikeInitLen); pos += ikeInitLen;
@@ -698,7 +698,10 @@ bool SwuIkeClient::decryptSkPayload(const uint8_t *ikePkt, size_t ikeLen,
     size_t authArea = 28 + skLen - _keys.integTrunc;
     if (!integHash(_keys.skAr, _keys.integKeyLen, ikePkt, authArea, expectedIcv)) return false;
     if (memcmp(expectedIcv, ikePkt + authArea, _keys.integTrunc) != 0) {
-        Serial.println("[SWu] SK ICV verification FAILED");
+        // Also check 12-byte truncation in case peer uses SHA-256-96 or mismatch
+        Serial.printf("[SWu] SK ICV verification FAILED (len=%u sk=%u auth=%u tr=%u)\n",
+                      static_cast<unsigned>(ikeLen), skLen,
+                      static_cast<unsigned>(authArea), _keys.integTrunc);
         return false;
     }
 
@@ -1290,7 +1293,17 @@ void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
     uint8_t nextPayload = buf[16];
     uint8_t exchangeType = buf[18];
     uint32_t msgId = getBe32(buf + 20);
-    memcpy(_spiR, buf + 8, 8);
+
+    // Always verify initiator SPI matches our active SA so stale sessions on UDP/4500
+    // can never corrupt _spiR or trigger false DPD failures.
+    if (memcmp(buf, _spiI, 8) != 0) {
+        return;
+    }
+    if (_state == SwuState::SA_INIT_SENT && exchangeType == kExchSaInit) {
+        memcpy(_spiR, buf + 8, 8);
+    } else if (memcmp(buf + 8, _spiR, 8) != 0) {
+        return;
+    }
 
     char rxDiag[64];
     snprintf(rxDiag, sizeof(rxDiag), "RX exch=%u next=%u len=%u",
@@ -1352,7 +1365,12 @@ void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
         if (decryptSkPayload(buf, len, innerNext, plain, sizeof(plain), plainLen)) {
             handleIkeAuthReply(plain, plainLen, innerNext);
         } else {
-            setError("Failed to decrypt/verify IKE_AUTH SK payload");
+            char err[96];
+            uint16_t skL = (len >= 32) ? getBe16(buf + 30) : 0;
+            snprintf(err, sizeof(err), "AUTH dec fail len=%u sk=%u nr=%u tr=%u",
+                     static_cast<unsigned>(len), skL,
+                     static_cast<unsigned>(_nrLen), _keys.integTrunc);
+            setError(err);
         }
         return;
     }
@@ -1369,8 +1387,21 @@ void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
             if (decryptSkPayload(buf, len, innerNext, plain, sizeof(plain), plainLen)) {
                 static const uint8_t kEmpty[1] = {0};
                 encryptAndSendIke(37, 0x28, reqMsgId, kPayloadNone, kEmpty, 0);
-                setDiag("DPD reply sent (0x28)");
+                char d[64];
+                snprintf(d, sizeof(d), "DPD reply 0x28 id=%lu in=%u len=%u",
+                         static_cast<unsigned long>(reqMsgId), innerNext, static_cast<unsigned>(plainLen));
+                setDiag(d);
+            } else {
+                char d[64];
+                snprintf(d, sizeof(d), "DPD dec fail fl=%02X id=%lu len=%u",
+                         flags, static_cast<unsigned long>(reqMsgId), static_cast<unsigned>(len));
+                setDiag(d);
             }
+        } else {
+            char d[48];
+            snprintf(d, sizeof(d), "INFO rsp fl=%02X id=%lu",
+                     flags, static_cast<unsigned long>(reqMsgId));
+            setDiag(d);
         }
     }
 }

@@ -302,8 +302,16 @@ bool SimIso7816::transceiveApdu(const uint8_t *cmd, size_t cmdLen,
         size_t sent = 0;
         size_t expectedRx = (lc == 0 && cmdLen >= 5) ? (p3 == 0 ? 256 : p3) : 0;
         bool done = false;
+        // A card can stretch processing with NULL procedure bytes (0x60), but
+        // it must not hold the web request forever if it gets stuck.
+        const uint64_t procedureDeadlineUs = nowUs() + 10000000ULL;
 
         while (!done) {
+            if (nowUs() >= procedureDeadlineUs) {
+                Serial.printf("[APDU] procedure timeout ins=%02X depth=%d sent=%u\n",
+                              ins, depth, static_cast<unsigned>(sent));
+                return false;
+            }
             uint8_t proc = 0;
             if (!rxByte(proc, 1000)) {
                 Serial.printf("[APDU] timeout waiting proc byte (depth=%d)\n", depth);
