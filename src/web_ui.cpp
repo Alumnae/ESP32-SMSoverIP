@@ -207,9 +207,12 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <input type="text" id="cpMcc" placeholder="MCC" style="max-width:70px">
       <input type="text" id="cpMnc" placeholder="MNC" style="max-width:70px">
       <input type="text" id="cpName" data-i18n-ph="ph_cp_name" placeholder="Nome" style="max-width:130px">
+      <input type="text" id="cpEpdg" placeholder="ePDG FQDN override" style="min-width:190px">
+      <input type="text" id="cpImsDomain" placeholder="IMS domain override" style="min-width:170px">
       <input type="text" id="cpApn" data-i18n-ph="ph_cp_apn" placeholder="APN (ims)" value="ims" style="max-width:100px">
       <input type="text" id="cpPort" placeholder="500/4500" value="500" style="max-width:90px">
       <input type="text" id="cpPcscf" placeholder="P-CSCF attr (20/16384)" value="20" style="max-width:110px">
+      <input type="text" id="cpPcscfOverride" placeholder="P-CSCF address override" style="min-width:180px">
       <input type="text" id="cpPani" placeholder="PANI node ID (12 hex)" value="001122334455" style="max-width:150px">
       <input type="text" id="cpSecAlg" placeholder="IPsec auth alg" value="hmac-sha-1-96" style="max-width:140px">
       <input type="text" id="cpSecEalg" placeholder="IPsec enc alg" value="aes-cbc" style="max-width:100px">
@@ -219,6 +222,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <label style="font-size:12px"><input type="checkbox" id="cpInit" checked> INIT_CNT</label>
       <label style="font-size:12px"><input type="checkbox" id="cpSecAgree"> SEC_AGREE initially</label>
       <button class="ok sm" onclick="saveCarrier()" data-i18n="btn_save_prof">Salva profilo</button>
+      <button class="sec sm" onclick="newCarrier()">Nuovo / Pulisci</button>
     </div>
     <div style="overflow-x:auto;margin-top:8px">
       <table>
@@ -454,25 +458,59 @@ async function hangupCall() {
 async function loadCarriers() {
   const r = await fetch('/api/carriers');
   const d = await r.json();
-  document.getElementById('carrierBody').innerHTML = (d.profiles || []).map(c =>
+  window._carrierProfiles = d.profiles || [];
+  document.getElementById('carrierBody').innerHTML = window._carrierProfiles.map((c, i) =>
     `<tr>
       <td class="mono">${c.mcc}-${c.mnc}</td>
       <td>${c.name}</td>
       <td class="mono">${c.apn} :${c.initPort} (P${c.pcscfAttrType})</td>
       <td class="mono">${c.useCertReq?'C':'-'}${c.useEapOnly?'E':'-'}${c.useInitialContact?'I':'-'}</td>
       <td class="mono">${c.smsTargetUri || 'SMSC-derived'}</td>
-      <td><button class="bad sm" onclick="delCarrier('${c.mcc}','${c.mnc}')">✕</button></td>
+      <td style="white-space:nowrap"><button class="sec sm" onclick="editCarrier(${i})">Modifica</button> <button class="bad sm" onclick="delCarrier('${c.mcc}','${c.mnc}')">✕</button></td>
     </tr>`
   ).join('');
+}
+function editCarrier(i) {
+  const c = (window._carrierProfiles || [])[i];
+  if (!c) return;
+  const fields = {
+    cpMcc:c.mcc, cpMnc:c.mnc, cpName:c.name, cpEpdg:c.epdgFqdn,
+    cpImsDomain:c.imsDomain, cpApn:c.apn, cpPort:c.initPort,
+    cpPcscf:c.pcscfAttrType, cpPcscfOverride:c.pcscfOverride,
+    cpPani:c.paniNodeId, cpSecAlg:c.securityClientAlg,
+    cpSecEalg:c.securityClientEalg, cpSmsTarget:c.smsTargetUri
+  };
+  Object.entries(fields).forEach(([id, value]) => { document.getElementById(id).value = value ?? ''; });
+  document.getElementById('cpCert').checked = !!c.useCertReq;
+  document.getElementById('cpEap').checked = !!c.useEapOnly;
+  document.getElementById('cpInit').checked = !!c.useInitialContact;
+  document.getElementById('cpSecAgree').checked = !!c.secAgreeOnInitialRegister;
+  document.getElementById('cpName').focus();
+}
+function newCarrier() {
+  ['cpMcc','cpMnc','cpName','cpEpdg','cpImsDomain','cpPcscfOverride','cpSmsTarget'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('cpApn').value = 'ims';
+  document.getElementById('cpPort').value = '500';
+  document.getElementById('cpPcscf').value = '20';
+  document.getElementById('cpPani').value = '001122334455';
+  document.getElementById('cpSecAlg').value = 'hmac-sha-1-96';
+  document.getElementById('cpSecEalg').value = 'aes-cbc';
+  document.getElementById('cpCert').checked = true;
+  document.getElementById('cpEap').checked = true;
+  document.getElementById('cpInit').checked = true;
+  document.getElementById('cpSecAgree').checked = false;
 }
 async function saveCarrier() {
   const p = new URLSearchParams({
     mcc: document.getElementById('cpMcc').value.trim(),
     mnc: document.getElementById('cpMnc').value.trim(),
     name: document.getElementById('cpName').value.trim(),
+    epdgFqdn: document.getElementById('cpEpdg').value.trim(),
+    imsDomain: document.getElementById('cpImsDomain').value.trim(),
     apn: document.getElementById('cpApn').value.trim() || 'ims',
     initPort: document.getElementById('cpPort').value.trim() || '500',
     pcscfAttrType: document.getElementById('cpPcscf').value.trim() || '20',
+    pcscfOverride: document.getElementById('cpPcscfOverride').value.trim(),
     paniNodeId: document.getElementById('cpPani').value.trim() || '001122334455',
     securityClientAlg: document.getElementById('cpSecAlg').value.trim() || 'hmac-sha-1-96',
     securityClientEalg: document.getElementById('cpSecEalg').value.trim() || 'aes-cbc',
