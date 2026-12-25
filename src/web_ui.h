@@ -43,7 +43,7 @@ private:
     void handleApiReset();
     void handleApiApdu();
 
-    void handleApiSms();
+    void handleApiSms(bool statusOnly = false);
     void handleApiVowifiStart();
     void handleApiVowifiStop();
     void handleApiSmsSend();

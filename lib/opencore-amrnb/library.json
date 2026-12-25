@@ -1,0 +1,24 @@
+{
+  "name": "opencore-amrnb",
+  "version": "0.1.6",
+  "description": "Fixed-point AMR-NB encoder/decoder (Apache 2.0) for ESP32-S3 VoWiFi voicemail",
+  "license": "Apache-2.0",
+  "build": {
+    "flags": [
+      "-Iamrnb",
+      "-Ioscl",
+      "-Iopencore/codecs_v2/audio/gsm_amr/amr_nb/dec/src",
+      "-Iopencore/codecs_v2/audio/gsm_amr/amr_nb/dec/include",
+      "-Iopencore/codecs_v2/audio/gsm_amr/amr_nb/common/include",
+      "-Iopencore/codecs_v2/audio/gsm_amr/amr_nb/enc/src",
+      "-Iopencore/codecs_v2/audio/gsm_amr/common/dec/include",
+      "-w"
+    ],
+    "srcFilter": [
+      "+<amrnb/wrapper.cpp>",
+      "+<opencore/codecs_v2/audio/gsm_amr/amr_nb/dec/src/*.cpp>",
+      "+<opencore/codecs_v2/audio/gsm_amr/amr_nb/enc/src/*.cpp>",
+      "+<opencore/codecs_v2/audio/gsm_amr/amr_nb/common/src/*.cpp>"
+    ]
+  }
+}

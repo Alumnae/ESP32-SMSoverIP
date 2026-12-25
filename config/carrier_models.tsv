@@ -1,0 +1,26 @@
+# Verified & analyzed carrier profile models for ESP32-SMSoverIP.
+# Format: 18 tab-separated columns matching LittleFS /carriers.tsv
+# (see config/CARRIER_PROFILE_FORMAT.md for column definitions).
+#
+# Lines starting with '#' are comments; copy individual data rows into /carriers.tsv
+# (or apply them via the Web UI Operators panel).
+
+# spusu UK (234-40) — No sec-agree / no Gm IPsec; plaintext SIP inside SWu ESP.
+# Verified live: TUNNEL_UP + IMS 200 OK + SMS RX/TX + Calls IN/OUT.
+234	40	spusu UK			ims	500	1	1	1	20		001122334455	hmac-sha-1-96	aes-cbc	0		
+
+# spusu Italy (222-56) — No sec-agree / no Gm IPsec; plaintext SIP inside SWu ESP.
+# Verified live: TUNNEL_UP + IMS 200 OK + SMS RX/TX (Unicode/emoji) + Calls IN/OUT + overnight DPD.
+222	56	spusu Italy			ims	500	1	1	1	20		001122334455	hmac-sha-1-96	aes-cbc	0		
+
+# VOXI UK / Vodafone UK (234-15) — Requires sec-agree + Gm IPsec ESP (aes-cbc / hmac-sha-1-96).
+# Inbound INVITE/MESSAGE arrive over TCP inside Gm ESP toward UE port-s; RP-ACK replies on that TCP conn.
+# Verified live: TUNNEL_UP + IMS 200 OK + Calls IN + SMS RX.
+234	15	VOXI / Vodafone UK			ims	500	1	1	1	20		001122334455	hmac-sha-1-96	aes-cbc	1	tel:+447785016005	+447785016005
+
+# Vodafone Italy (222-10) — Requires sec-agree + Gm IPsec ESP (aes-cbc / hmac-sha-1-96).
+# Folded multi-line WWW-Authenticate (RFC 3261 §7.3.1); protected port-s in Via/Contact;
+# minimal INVITE (no sec-agree/PANI/precondition/Path-as-Route) avoids 503.
+# Carrier bundle 69.0 reports SMS.enableInNonVoLTEMode=False.
+# Verified live: TUNNEL_UP + IMS 200 OK + Outbound INVITE (100 Trying + 183 Session Progress + RTP).
+222	10	Vodafone Italy			ims	500	1	1	1	20		001122334455	hmac-sha-1-96	aes-cbc	1		

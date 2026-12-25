@@ -7,7 +7,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "0.2.7"
+#define FIRMWARE_VERSION "0.2.31"
 #endif
 
 // ---- Wi-Fi credentials (override in include/secrets.h) ----

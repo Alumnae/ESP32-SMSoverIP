@@ -25,6 +25,7 @@ struct CarrierProfile {
     char securityClientEalg[24] = "aes-cbc";
     bool secAgreeOnInitialRegister = false; // false = auto-negotiate if challenged with 421
     char smsTargetUri[96] = {0}; // Empty derives the SIP SMSC URI from the SIM SMSC number.
+    char smscOverride[24] = {0}; // Empty uses the SMSC read from the SIM.
 };
 
 class CarrierProfileManager {

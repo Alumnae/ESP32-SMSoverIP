@@ -6,8 +6,10 @@
 
 #include "config.h"
 #include "telegram_bot.h"
+#include "voicemail.h"
 
 extern TelegramBot &appTelegram();
+extern VoicemailManager &appVoicemail();
 extern String appNowTimestamp();
 
 namespace {
@@ -25,6 +27,14 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
   .wrap { max-width:960px; margin:0 auto; }
   .app-layout { display:grid; grid-template-columns:minmax(0,3fr) minmax(0,7fr); gap:14px; align-items:start; }
   .page-stage { min-width:0; }
+  .keypad { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; max-width:240px; margin-top:12px; }
+  .keypad button { min-height:38px; padding:4px; background:#334155; }
+  .switch { display:inline-flex; align-items:center; gap:8px; cursor:pointer; }
+  .switch input { appearance:none; width:42px; height:24px; border-radius:14px; background:#475569; margin:0; padding:3px; cursor:pointer; }
+  .switch input::before { content:""; display:block; width:18px; height:18px; background:white; border-radius:50%; }
+  .switch input:checked { background:#15803d; }
+  .switch input:checked::before { transform:translateX(18px); }
+  .switch input:disabled { opacity:.65; }
   .side-nav { position:sticky; top:12px; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:8px; }
   .nav-button { display:block; width:100%; text-align:left; background:transparent; color:var(--mut); margin:2px 0; }
   .nav-button.active { background:#075985; color:#fff; }
@@ -84,7 +94,9 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
   <nav class="side-nav" aria-label="Sezioni">
     <button type="button" class="nav-button active" data-page="status" data-i18n="sim_status">Stato SIM</button>
     <button type="button" class="nav-button" data-page="profiles" data-i18n="profiles_title">Profili SIM</button>
-    <button type="button" class="nav-button" data-page="sms" data-i18n="sms_title">VoWiFi / SMS</button>
+    <button type="button" class="nav-button" data-page="sms">SMS over IP</button>
+    <button type="button" class="nav-button" data-page="vowifi" data-i18n="connection_title">Stato VoWiFi</button>
+    <button type="button" class="nav-button" data-page="logs">Log</button>
     <button type="button" class="nav-button" data-page="calls" data-i18n="calls_title">Chiamate</button>
     <button type="button" class="nav-button" data-page="telegram" data-i18n="tg_title">Telegram</button>
     <button type="button" class="nav-button" data-page="carriers" data-i18n="carriers_title">Operatori</button>
@@ -113,20 +125,33 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
   </div>
 
-  <div id="page-sms" class="card page-view">
+  <div id="page-vowifi" class="card page-view">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-      <strong data-i18n="sms_title">VoWiFi / SMS over IP</strong>
+      <strong data-i18n="connection_title">Stato VoWiFi</strong>
       <div style="display:flex;gap:8px">
-        <button class="ok sm" onclick="vowifiStart()" data-i18n="btn_start_vw">Start VoWiFi</button>
-        <button class="bad sm" onclick="vowifiStop()" data-i18n="btn_stop">Stop</button>
-        <button class="sec sm" onclick="loadSms();loadStatus();" data-i18n="btn_refresh">Aggiorna</button>
+        <label class="switch" aria-label="VoWiFi">
+          <input type="checkbox" role="switch" id="vowifiEnabled" onchange="toggleVowifi()" disabled>
+          <span id="vowifiToggleText">OFF</span>
+        </label>
+        <button class="sec sm" onclick="loadConnection()" data-i18n="btn_refresh">Aggiorna</button>
       </div>
     </div>
-    <div id="smsError" role="alert" style="color:#f87171;font-size:12px;margin-top:8px"></div>
-    <div class="grid" style="margin-top:12px" id="smsGrid"></div>
+    <div class="grid" style="margin-top:12px" id="connectionGrid"></div>
     <div class="row">
       <input type="text" id="epdgOverride" data-i18n-ph="ph_epdg" placeholder="ePDG FQDN override (opzionale)">
     </div>
+  </div>
+  <div id="page-logs" class="card page-view">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong data-i18n="log_title">Console Log (SWu / IMS / SIP)</strong>
+      <button class="bad sm" onclick="clearConnectionLog()" data-i18n="clear_log">Elimina log</button>
+    </div>
+    <div id="logStatus" role="status"></div>
+    <pre id="vwLog" style="height:60vh;min-height:240px;white-space:pre-wrap;overflow-wrap:anywhere;color:#93c5fd">-</pre>
+  </div>
+  <div id="page-sms" class="card page-view">
+    <strong>SMS over IP</strong>
+    <div id="smsError" role="alert" style="color:#f87171;font-size:12px;margin-top:8px"></div>
     <div class="row">
       <input type="text" id="smsTo" placeholder="+393xxxxxxxxx" style="max-width:210px">
       <input type="text" id="smsText" data-i18n-ph="ph_sms_text" placeholder="Testo SMS (GSM-7 / UCS-2)" style="flex:1;min-width:180px">
@@ -134,12 +159,10 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
     <pre id="smsOut" style="display:none"></pre>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap">
-      <strong style="font-size:13px" data-i18n="log_title">Console Log (SWu / IMS / SIP)</strong>
+      <strong style="font-size:13px" data-i18n="sms_archive">Archivio SMS (LittleFS)</strong>
       <button class="sec sm" onclick="loadSms()" data-i18n="btn_refresh">Aggiorna</button>
     </div>
-    <pre id="vwLog" style="max-height:130px;white-space:pre-wrap;word-break:break-word;color:#93c5fd">-</pre>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px;flex-wrap:wrap">
-      <strong style="font-size:13px" data-i18n="sms_archive">Archivio SMS (LittleFS)</strong>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <a href="/api/sms/export?fmt=csv" style="text-decoration:none"><button class="sec sm" type="button" data-i18n="btn_csv">CSV</button></a>
         <a href="/api/sms/export?fmt=xls" style="text-decoration:none"><button class="sec sm" type="button" data-i18n="btn_excel">Excel</button></a>
@@ -160,15 +183,54 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <span class="badge off" id="callStateBadge">IDLE</span>
     </div>
     <div class="row">
-      <input type="text" id="callTo" placeholder="+393xxxxxxxxx" style="max-width:240px">
+      <input type="text" id="callTo" inputmode="tel" autocomplete="off" maxlength="40"
+             aria-label="Numero o codice USSD" placeholder="Numero o codice USSD" style="max-width:240px">
       <button class="ok" onclick="dialCall()" data-i18n="btn_dial">Chiama (auto-BYE)</button>
       <button class="bad" onclick="hangupCall()" data-i18n="btn_hangup">Riaggancia</button>
       <button class="sec sm" onclick="loadCalls()" data-i18n="btn_refresh">Aggiorna</button>
     </div>
+    <div id="callKeypad" class="keypad" aria-label="Tastierino"></div>
+    <div class="row"><button class="sec sm" onclick="dialKey('+')">+</button>
+      <button class="sec sm" onclick="dialKey('⌫')">⌫</button>
+      <button onclick="sendUssd(false)">Invia USSD</button></div>
+    <pre id="ussdResult" role="status" style="display:none;white-space:pre-wrap"></pre>
+    <form id="ussdReplyForm" class="row" style="display:none" onsubmit="event.preventDefault(); sendUssd(true)">
+      <input type="text" id="ussdReply" maxlength="80" autocomplete="off" aria-label="Risposta USSD" placeholder="Risposta USSD">
+      <button type="submit">Rispondi</button>
+    </form>
     <div style="overflow-x:auto;margin-top:8px">
       <table>
         <thead><tr><th data-i18n="th_type">Tipo</th><th data-i18n="th_number">Numero</th><th data-i18n="th_state">Stato</th><th data-i18n="th_time">Ora</th></tr></thead>
         <tbody id="callBody"><tr><td colspan="4" style="color:#94a3b8">Nessuna chiamata registrata.</td></tr></tbody>
+      </table>
+    </div>
+    <hr style="border:0;border-top:1px solid #334155;margin:14px 0">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong>Segreteria VoWiFi</strong>
+      <span class="badge off" id="vmStateBadge">OFF</span>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="vmEnabled"> Attiva</label>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px">Max (s): <input type="number" id="vmMaxSec" min="5" max="90" value="30" style="width:68px"></label>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px">Auto-termina (s, 0=manuale): <input type="number" id="vmAutoHangup" min="0" max="120" value="5" style="width:68px"></label>
+      <button class="sm" onclick="saveVm()">Salva</button>
+      <button class="sec sm" onclick="loadVm()">Aggiorna</button>
+      <span id="vmSpace" style="font-size:12px;color:#94a3b8"></span>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <input type="text" id="vmGreetText" maxlength="190" placeholder="Testo saluto (anteprima TTS nel browser)" style="flex:2;min-width:200px">
+      <button class="sec sm" onclick="previewVmTts()">Anteprima TTS</button>
+      <label class="sec sm" style="display:inline-flex;align-items:center;padding:6px 10px;border-radius:6px;background:#334155;color:#f1f5f9;font-size:12px;cursor:pointer">
+        Carica audio<input type="file" id="vmGreetFile" accept="audio/*" style="display:none" onchange="uploadVmGreeting(this)">
+      </label>
+      <button class="bad sm" onclick="resetVmGreeting()">Tono default</button>
+    </div>
+    <div id="vmGreetInfo" style="font-size:12px;color:#94a3b8;margin-top:2px"></div>
+    <audio id="vmPlayer" controls style="width:100%;margin-top:8px;display:none"></audio>
+    <div style="overflow-x:auto;margin-top:8px">
+      <table>
+        <thead><tr><th>Mittente</th><th>Data</th><th>Durata</th><th>Azioni</th></tr></thead>
+        <tbody id="vmBody"><tr><td colspan="4" style="color:#94a3b8">Nessun messaggio in segreteria.</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -224,6 +286,8 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <input type="text" id="cpSecAlg" placeholder="IPsec auth alg" value="hmac-sha-1-96" style="max-width:140px">
       <input type="text" id="cpSecEalg" placeholder="IPsec enc alg" value="aes-cbc" style="max-width:100px">
       <input type="text" id="cpSmsTarget" placeholder="SMS SIP target (optional)" style="max-width:190px">
+      <label for="cpSmsc">SMSC</label>
+      <input type="tel" id="cpSmsc" placeholder="Vuoto = SMSC della SIM" maxlength="23" style="max-width:210px">
       <label style="font-size:12px"><input type="checkbox" id="cpCert" checked> CERTREQ</label>
       <label style="font-size:12px"><input type="checkbox" id="cpEap" checked> EAP_ONLY</label>
       <label style="font-size:12px"><input type="checkbox" id="cpInit" checked> INIT_CNT</label>
@@ -268,6 +332,9 @@ function showPage(name) {
   localStorage.setItem('activePanel', name);
   if (name === 'profiles') loadProfiles();
   if (name === 'sms') loadSms();
+  if (name === 'vowifi') loadConnection();
+  if (name === 'logs') loadConnectionLog();
+  if (name === 'calls') loadCalls();
   if (name === 'carriers') loadSipImei();
 }
 document.querySelectorAll('.nav-button').forEach(el => el.addEventListener('click', () => showPage(el.dataset.page)));
@@ -352,47 +419,96 @@ async function sendApdu() {
   const d = await r.json();
   document.getElementById('apduOut').textContent = JSON.stringify(d, null, 2);
 }
-async function loadSms() {
-  const errorEl = document.getElementById('smsError');
-  if (errorEl) errorEl.textContent = '';
+async function loadConnection() {
+  const grid = document.getElementById('connectionGrid');
   try {
-  const r = await fetch('/api/sms');
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const d = await r.json();
-  document.getElementById('smsGrid').innerHTML = [
-    kv(t('k_swu'), d.swuState),
-    kv(t('k_epdg_fqdn'), d.epdgFqdn),
-    kv(t('k_epdg_ip'), d.epdgIp),
-    kv(t('k_inner_ip'), d.innerIp),
-    kv(t('k_pcscf'), d.pcscfIp),
-    kv(t('k_ims'), d.imsRegistered ? 'YES' : 'NO'),
-    kv(t('k_msisdn'), d.msisdn || '-'),
-    kv(t('k_txrx'), `${d.txCount} / ${d.rxCount}`),
-    kv(t('k_err'), d.lastError),
-  ].join('');
+    const r = await fetch('/api/vowifi/status');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json();
+    const toggle = document.getElementById('vowifiEnabled');
+    if (!vowifiChanging) {
+      toggle.checked = d.enabled;
+      toggle.disabled = false;
+      document.getElementById('vowifiToggleText').textContent = d.enabled ? 'ON' : 'OFF';
+    }
+    grid.innerHTML = [
+      kv(t('k_swu'), d.swuState),
+      kv(t('k_epdg_fqdn'), d.epdgFqdn),
+      kv(t('k_epdg_ip'), d.epdgIp),
+      kv(t('k_inner_ip'), d.innerIp),
+      kv(t('k_pcscf'), d.pcscfIp),
+      kv(t('k_ims'), d.imsRegistered ? 'YES' : 'NO'),
+      kv(t('k_msisdn'), d.msisdn || '-'),
+      kv(t('k_txrx'), `${d.txCount} / ${d.rxCount}`),
+      kv(t('k_err'), d.lastError),
+    ].join('');
+  } catch {
+    grid.textContent = t('connection_error');
+  }
+}
+let logRevision = 0;
+let logClearing = false;
+async function loadConnectionLog() {
+  if (logClearing) return;
+  const revision = ++logRevision;
   const logEl = document.getElementById('vwLog');
-  if (logEl) {
-    logEl.textContent = d.diagInfo ? d.diagInfo.split(' | ').join('\n') : '-';
-    logEl.scrollTop = logEl.scrollHeight;
+  const status = document.getElementById('logStatus');
+  try {
+    const r = await fetch('/api/log', { cache:'no-store' });
+    if (!r.ok) throw new Error();
+    const content = await r.text();
+    if (revision !== logRevision) return;
+    const follow = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 24;
+    logEl.textContent = content || '-';
+    if (follow) logEl.scrollTop = logEl.scrollHeight;
+    status.textContent = r.headers.get('X-Log-Full') === '1' ? t('log_full') : '';
+  } catch {
+    if (revision === logRevision) status.textContent = t('log_error');
   }
-  const body = document.getElementById('smsBody');
-  if (!d.messages || d.messages.length === 0) {
-    body.innerHTML = '<tr><td colspan="5" style="color:#94a3b8">Nessun SMS salvato.</td></tr>';
-  } else {
-    body.innerHTML = d.messages.slice().reverse().map(m => {
-      const dirBadge = m.outgoing
-        ? (m.delivered ? '<span class="badge on">TX</span>' : '<span class="badge off">TX*</span>')
-        : '<span class="badge on">RX</span>';
-      return `<tr>
-        <td>${dirBadge}</td>
-        <td class="mono">${m.peer}</td>
-        <td class="mono">${m.timestamp}</td>
-        <td>${m.text}</td>
-        <td><button class="bad sm" onclick="deleteSms(${m.id})">✕</button></td>
-      </tr>`;
-    }).join('');
+}
+async function clearConnectionLog() {
+  if (logClearing || !confirm(t('clear_log_confirm'))) return;
+  logClearing = true;
+  ++logRevision;
+  try {
+    const r = await fetch('/api/log/clear', { method:'POST' });
+    if (!r.ok) throw new Error();
+  } catch {
+    toast(t('clear_log_error'), true);
+  } finally {
+    logClearing = false;
+    await loadConnectionLog();
   }
+}
+let smsLoadSequence = 0;
+async function loadSms() {
+  const sequence = ++smsLoadSequence;
+  const errorEl = document.getElementById('smsError');
+  errorEl.textContent = '';
+  try {
+    const r = await fetch('/api/sms?view=archive');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json();
+    if (sequence !== smsLoadSequence) return;
+    const body = document.getElementById('smsBody');
+    if (!d.messages || d.messages.length === 0) {
+      body.innerHTML = '<tr><td colspan="5" style="color:#94a3b8">Nessun SMS salvato.</td></tr>';
+    } else {
+      body.innerHTML = d.messages.slice().reverse().map(m => {
+        const dirBadge = m.outgoing
+          ? (m.delivered ? '<span class="badge on">TX</span>' : '<span class="badge off">TX*</span>')
+          : '<span class="badge on">RX</span>';
+        return `<tr>
+          <td>${dirBadge}</td>
+          <td class="mono">${m.peer}</td>
+          <td class="mono">${m.timestamp}</td>
+          <td>${m.text}</td>
+          <td><button class="bad sm" onclick="deleteSms(${m.id})">✕</button></td>
+        </tr>`;
+      }).join('');
+    }
   } catch (e) {
+    if (sequence !== smsLoadSequence) return;
     if (errorEl) errorEl.textContent = `Errore caricamento SMS: ${e.message || e}`;
     const body = document.getElementById('smsBody');
     if (body) body.innerHTML = '<tr><td colspan="5" style="color:#f87171">Impossibile caricare l’archivio SMS.</td></tr>';
@@ -410,19 +526,23 @@ async function clearSms() {
   toast('Archivio SMS svuotato');
   await loadSms();
 }
-async function vowifiStart() {
-  const epdg = document.getElementById('epdgOverride').value.trim();
-  const r = await fetch('/api/vowifi/start', { method:'POST', body:new URLSearchParams(epdg ? { epdg } : {}) });
-  const d = await r.json();
-  toast(d.ok ? 'IKE_SA_INIT inviato' : (d.error || 'Errore SWu'), !d.ok);
-  setTimeout(() => { loadSms(); loadStatus(); }, 1000);
-  setTimeout(() => { loadSms(); loadStatus(); }, 3500);
-  setTimeout(() => { loadSms(); loadStatus(); }, 8000);
-}
-async function vowifiStop() {
-  await fetch('/api/vowifi/stop', { method:'POST' });
-  toast('VoWiFi fermato');
-  await loadSms();
+let vowifiChanging = false;
+async function toggleVowifi() {
+  const toggle = document.getElementById('vowifiEnabled');
+  vowifiChanging = true;
+  toggle.disabled = true;
+  try {
+    const epdg = document.getElementById('epdgOverride').value.trim();
+    const action = toggle.checked ? 'start' : 'stop';
+    const r = await fetch('/api/vowifi/' + action, { method:'POST', body:new URLSearchParams({ epdg }) });
+    const d = await r.json();
+    if (!d.ok && !d.enabled) throw new Error(d.error || 'Errore VoWiFi');
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    vowifiChanging = false;
+    await loadConnection();
+  }
 }
 async function sendSms() {
   const to = document.getElementById('smsTo').value.trim();
@@ -438,6 +558,7 @@ async function sendSms() {
 async function loadCalls() {
   const r = await fetch('/api/calls');
   const d = await r.json();
+  renderUssd(d.ussd);
   const badge = document.getElementById('callStateBadge');
   badge.textContent = d.state + (d.peer ? ' ' + d.peer : '');
   badge.className = 'badge ' + (d.state === 'IDLE' ? 'off' : 'on');
@@ -453,15 +574,157 @@ async function loadCalls() {
 }
 async function dialCall() {
   const to = document.getElementById('callTo').value.trim();
+  if (to.startsWith('*') || to.startsWith('#')) return sendUssd(false);
   const r = await fetch('/api/calls/dial', { method:'POST', body:new URLSearchParams({ to }) });
   const d = await r.json();
   toast(d.ok ? 'INVITE inviato (auto-BYE su risposta)' : (d.error || 'Errore'), !d.ok);
   await loadCalls();
 }
+function dialKey(key) {
+  const input = document.getElementById('callTo');
+  if (key === '⌫') input.value = input.value.slice(0, -1);
+  else if (input.value.length < input.maxLength) input.value += key;
+}
+for (const key of '123456789*0#') {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = key;
+  button.onclick = () => dialKey(key);
+  document.getElementById('callKeypad').appendChild(button);
+}
+function renderUssd(ussd) {
+  if (!ussd) return;
+  const result = document.getElementById('ussdResult');
+  result.style.display = ussd.state === 'idle' ? 'none' : '';
+  result.textContent = ussd.text || (ussd.state === 'starting' || ussd.state === 'waiting' ? 'In attesa della rete…' : '');
+  document.getElementById('ussdReplyForm').style.display = ussd.state === 'prompt' ? 'flex' : 'none';
+}
+async function sendUssd(reply) {
+  const field = document.getElementById(reply ? 'ussdReply' : 'callTo');
+  try {
+    const r = await fetch('/api/ussd', { method:'POST',
+      body:new URLSearchParams({ value: field.value.trim(), reply: reply ? '1' : '0' }) });
+    const d = await r.json();
+    if (!d.ok) toast(d.error || 'Richiesta USSD non inviata', true);
+    if (reply && d.ok) field.value = '';
+    renderUssd(d.ussd);
+  } catch {
+    toast('Impossibile inviare la richiesta USSD', true);
+  }
+}
 async function hangupCall() {
   await fetch('/api/calls/hangup', { method:'POST' });
   toast('Chiamata terminata');
   await loadCalls();
+}
+function pcmToUlawJs(s) {
+  let sign = (s < 0) ? 0x80 : 0;
+  let v = Math.min(32635, Math.abs(Math.round(s * 32767))) + 0x84;
+  let exp = 7;
+  for (let mask = 0x4000; (v & mask) === 0 && exp > 0; exp--, mask >>= 1) {}
+  let mant = (v >> (exp + 3)) & 0x0F;
+  return (~(sign | (exp << 4) | mant)) & 0xFF;
+}
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+async function loadVm() {
+  try {
+    const r = await fetch('/api/vm');
+    const d = await r.json();
+    document.getElementById('vmEnabled').checked = !!d.enabled;
+    document.getElementById('vmMaxSec').value = d.maxDurationSec || 30;
+    document.getElementById('vmAutoHangup').value = (d.autoHangupSec !== undefined) ? d.autoHangupSec : 5;
+    const gt = document.getElementById('vmGreetText');
+    if (document.activeElement !== gt) gt.value = d.greetingText || '';
+    const b = document.getElementById('vmStateBadge');
+    b.textContent = d.enabled ? (d.state === 'IDLE' ? 'ON' : d.state) : 'OFF';
+    b.className = 'badge ' + (d.enabled ? 'on' : 'off');
+    const freeKb = Math.round((d.freeBytes || 0) / 1024);
+    const totKb = Math.round((d.totalBytes || 0) / 1024);
+    document.getElementById('vmSpace').textContent = `Spazio libero: ${freeKb} / ${totKb} KB`;
+    document.getElementById('vmGreetInfo').textContent = d.hasGreeting
+      ? `Saluto personalizzato attivo (${d.greetingSec}s, G.711 8 kHz)`
+      : 'Saluto attivo: tono + beep predefinito offline';
+    const body = document.getElementById('vmBody');
+    if (!d.records || !d.records.length) {
+      body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Nessun messaggio in segreteria.</td></tr>';
+      return;
+    }
+    body.innerHTML = d.records.map(m =>
+      `<tr><td>${esc(m.peer)}</td><td>${esc(m.timestamp)}</td><td>${m.durationSec}s</td>` +
+      `<td><button class="sm" onclick="playVm(${m.id})">Ascolta</button> ` +
+      `<a class="sec sm" style="padding:4px 8px;border-radius:6px;background:#334155;color:#f1f5f9;text-decoration:none;font-size:12px" href="/api/vm/play?id=${m.id}&dl=1">Scarica</a> ` +
+      `<button class="bad sm" onclick="delVm(${m.id})">Elimina</button></td></tr>`
+    ).join('');
+  } catch (e) { console.error('loadVm:', e); }
+}
+async function saveVm() {
+  const enabled = document.getElementById('vmEnabled').checked ? '1' : '0';
+  const maxSec = document.getElementById('vmMaxSec').value || '30';
+  const autoHangupSec = document.getElementById('vmAutoHangup').value;
+  const greetingText = document.getElementById('vmGreetText').value.trim();
+  const r = await fetch('/api/vm/config', { method:'POST', body:new URLSearchParams({ enabled, maxSec, autoHangupSec: autoHangupSec === '' ? '5' : autoHangupSec, greetingText }) });
+  const d = await r.json();
+  toast(d.ok ? 'Segreteria salvata' : (d.error || 'Errore'), !d.ok);
+  await loadVm();
+}
+function previewVmTts() {
+  const txt = document.getElementById('vmGreetText').value.trim();
+  if (!txt) { toast('Inserisci un testo per il saluto', true); return; }
+  if (!('speechSynthesis' in window)) { toast('TTS non supportato dal browser', true); return; }
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(txt);
+  u.lang = (typeof curLang !== 'undefined' && curLang) ? curLang : 'it-IT';
+  speechSynthesis.speak(u);
+}
+async function uploadVmGreeting(input) {
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (!file) return;
+  try {
+    toast('Conversione audio a 8 kHz G.711...');
+    const arr = await file.arrayBuffer();
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const decoded = await ac.decodeAudioData(arr);
+    const dur = Math.min(decoded.duration, 20);
+    const len = Math.max(1, Math.floor(dur * 8000));
+    const off = new OfflineAudioContext(1, len, 8000);
+    const src = off.createBufferSource();
+    src.buffer = decoded;
+    src.connect(off.destination);
+    src.start();
+    const rendered = await off.startRendering();
+    const ch = rendered.getChannelData(0);
+    const ulaw = new Uint8Array(ch.length);
+    for (let i = 0; i < ch.length; i++) ulaw[i] = pcmToUlawJs(ch[i]);
+    const fd = new FormData();
+    fd.append('file', new Blob([ulaw], { type:'application/octet-stream' }), 'greeting.ulaw');
+    const r = await fetch('/api/vm/greeting', { method:'POST', body:fd });
+    const d = await r.json();
+    toast(d.ok ? 'Saluto caricato' : (d.error || 'Errore upload'), !d.ok);
+    await loadVm();
+  } catch (e) {
+    toast('Errore conversione audio: ' + e.message, true);
+  }
+}
+async function resetVmGreeting() {
+  await fetch('/api/vm/greeting', { method:'DELETE' });
+  toast('Ripristinato tono predefinito');
+  await loadVm();
+}
+function playVm(id) {
+  const p = document.getElementById('vmPlayer');
+  p.style.display = 'block';
+  p.src = '/api/vm/play?id=' + id + '&t=' + Date.now();
+  p.play().catch(() => {});
+}
+async function delVm(id) {
+  await fetch('/api/vm/delete', { method:'POST', body:new URLSearchParams({ id }) });
+  toast('Registrazione eliminata');
+  await loadVm();
 }
 async function loadSipImei() {
   const field = document.getElementById('sipImei');
@@ -514,7 +777,7 @@ function editCarrier(i) {
     cpImsDomain:c.imsDomain, cpApn:c.apn, cpPort:c.initPort,
     cpPcscf:c.pcscfAttrType, cpPcscfOverride:c.pcscfOverride,
     cpPani:c.paniNodeId, cpSecAlg:c.securityClientAlg,
-    cpSecEalg:c.securityClientEalg, cpSmsTarget:c.smsTargetUri
+    cpSecEalg:c.securityClientEalg, cpSmsTarget:c.smsTargetUri, cpSmsc:c.smscOverride
   };
   Object.entries(fields).forEach(([id, value]) => { document.getElementById(id).value = value ?? ''; });
   document.getElementById('cpCert').checked = !!c.useCertReq;
@@ -524,7 +787,7 @@ function editCarrier(i) {
   document.getElementById('cpName').focus();
 }
 function newCarrier() {
-  ['cpMcc','cpMnc','cpName','cpEpdg','cpImsDomain','cpPcscfOverride','cpSmsTarget'].forEach(id => document.getElementById(id).value = '');
+  ['cpMcc','cpMnc','cpName','cpEpdg','cpImsDomain','cpPcscfOverride','cpSmsTarget','cpSmsc'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('cpApn').value = 'ims';
   document.getElementById('cpPort').value = '500';
   document.getElementById('cpPcscf').value = '20';
@@ -552,6 +815,7 @@ async function saveCarrier() {
     securityClientEalg: document.getElementById('cpSecEalg').value.trim() || 'aes-cbc',
     secAgreeOnInitialRegister: document.getElementById('cpSecAgree').checked ? '1' : '0',
     smsTargetUri: document.getElementById('cpSmsTarget').value.trim(),
+    smscOverride: document.getElementById('cpSmsc').value.trim(),
     useCertReq: document.getElementById('cpCert').checked ? '1' : '0',
     useEapOnly: document.getElementById('cpEap').checked ? '1' : '0',
     useInitialContact: document.getElementById('cpInit').checked ? '1' : '0',
@@ -569,6 +833,9 @@ const I18N = {
   it: {
     sim_status:"Stato eUICC & SIM attiva", btn_reset:"Reset & Leggi USIM", btn_refresh:"Aggiorna", profiles_title:"Profili installati",
     th_profile:"Profilo / Provider", th_iccid:"ICCID", th_state:"Stato", th_actions:"Azioni",
+    connection_title:"Stato VoWiFi", connection_error:"Impossibile leggere lo stato VoWiFi.",
+    clear_log:"Elimina log", clear_log_confirm:"Eliminare tutto il log?", clear_log_error:"Impossibile eliminare il log.",
+    log_full:"Log pieno (32 KiB). Eliminalo per riprendere la registrazione.", log_error:"Impossibile leggere il log.",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Avvia VoWiFi", btn_stop:"Ferma", log_title:"Console Log (SWu / IMS / SIP)",
     ph_epdg:"Override FQDN ePDG (opzionale)", ph_sms_text:"Testo SMS (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Invia SMS",
     sms_archive:"Archivio SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Svuota tutto",
@@ -586,6 +853,9 @@ const I18N = {
   en: {
     sim_status:"eUICC & Active SIM Status", btn_reset:"Reset & Read USIM", btn_refresh:"Refresh", profiles_title:"Installed Profiles",
     th_profile:"Profile / Provider", th_iccid:"ICCID", th_state:"Status", th_actions:"Actions",
+    connection_title:"VoWiFi status", connection_error:"Could not load VoWiFi status.",
+    clear_log:"Clear log", clear_log_confirm:"Clear the entire log?", clear_log_error:"Could not clear the log.",
+    log_full:"Log full (32 KiB). Clear it to resume logging.", log_error:"Could not load the log.",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Start VoWiFi", btn_stop:"Stop", log_title:"Console Log (SWu / IMS / SIP)",
     ph_epdg:"ePDG FQDN override (optional)", ph_sms_text:"SMS text (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Send SMS",
     sms_archive:"SMS Archive (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Clear All",
@@ -713,7 +983,7 @@ function setLang(lang) {
   document.getElementById('langSel').value = lang;
   document.querySelectorAll('[data-i18n]').forEach(el => {
     const k = el.getAttribute('data-i18n');
-    if (I18N[lang][k]) el.textContent = I18N[lang][k];
+    el.textContent = t(k);
   });
   document.querySelectorAll('[data-i18n-ph]').forEach(el => {
     const k = el.getAttribute('data-i18n-ph');
@@ -721,6 +991,7 @@ function setLang(lang) {
   });
   if (typeof loadStatus === 'function') loadStatus();
   if (typeof loadSms === 'function') loadSms();
+  if (document.getElementById('page-vowifi').classList.contains('active')) loadConnection();
 }
 async function loadTg() {
   const r = await fetch('/api/telegram');
@@ -766,12 +1037,18 @@ async function testTg() {
   await loadTg();
 }
 async function refreshAll() {
-  await Promise.allSettled([loadStatus(), loadSms(), loadCalls(), loadCarriers(), loadTg()]);
+  await Promise.allSettled([loadStatus(), loadSms(), loadCalls(), loadVm(), loadCarriers(), loadTg()]);
 }
 setLang(localStorage.getItem('lang') || 'it');
 showPage(localStorage.getItem('activePanel') || 'status');
 refreshAll();
-setInterval(() => { loadSms(); loadCalls(); }, 3000);
+setInterval(() => {
+  const page = document.querySelector('.page-view.active')?.id;
+  if (page === 'page-sms') loadSms();
+  if (page === 'page-calls') { loadCalls(); loadVm(); }
+  if (page === 'page-vowifi') loadConnection();
+  if (page === 'page-logs') loadConnectionLog();
+}, 3000);
 </script>
 </body>
 </html>)HTML";
@@ -828,6 +1105,10 @@ size_t WebUiServer::parseHex(const String &s, uint8_t *out, size_t maxLen) {
 extern bool appDialCall(const char *to);
 extern bool appHangupCall();
 extern String appGetCallsJson();
+extern bool appSetVowifi(bool enable, const char *epdg, uint16_t port);
+extern bool appSendUssd(const String &value, bool reply);
+extern const char *appUssdState();
+extern const String &appUssdText();
 
 void WebUiServer::begin(uint16_t port) {
     _ims.loadSipImei();
@@ -856,6 +1137,19 @@ void WebUiServer::begin(uint16_t port) {
     _server.on("/api/sim/reset", HTTP_POST, [this]() { handleApiReset(); });
     _server.on("/api/apdu", HTTP_POST, [this]() { handleApiApdu(); });
     _server.on("/api/sms", HTTP_GET, [this]() { handleApiSms(); });
+    _server.on("/api/vowifi/status", HTTP_GET, [this]() { handleApiSms(true); });
+    _server.on("/api/log", HTTP_GET, [this]() {
+        const char *history = _swu.diagHistory();
+        _server.sendHeader("Cache-Control", "no-store");
+        _server.sendHeader("X-Log-Full", _swu.diagHistoryFull() ? "1" : "0");
+        _server.setContentLength(strlen(history));
+        _server.send(200, "text/plain; charset=utf-8", "");
+        _server.sendContent(history, strlen(history));
+    });
+    _server.on("/api/log/clear", HTTP_POST, [this]() {
+        _swu.clearDiagHistory();
+        _server.send(200, "application/json", "{\"ok\":true}");
+    });
     _server.on("/api/vowifi/start", HTTP_POST, [this]() { handleApiVowifiStart(); });
     _server.on("/api/vowifi/stop", HTTP_POST, [this]() { handleApiVowifiStop(); });
     _server.on("/api/sms/send", HTTP_POST, [this]() { handleApiSmsSend(); });
@@ -934,7 +1228,19 @@ void WebUiServer::begin(uint16_t port) {
     _server.on("/api/carriers/save", HTTP_POST, [this]() { handleApiCarriersSave(); });
     _server.on("/api/carriers/delete", HTTP_POST, [this]() { handleApiCarriersDelete(); });
     _server.on("/api/calls", HTTP_GET, [this]() {
-        _server.send(200, "application/json", appGetCallsJson());
+        String json = appGetCallsJson();
+        json.remove(json.length() - 1);
+        json += String(",\"ussd\":{\"state\":\"") + appUssdState() +
+                "\",\"text\":\"" + jsonEscape(appUssdText().c_str()) + "\"}}";
+        _server.send(200, "application/json", json);
+    });
+    _server.on("/api/ussd", HTTP_POST, [this]() {
+        const bool ok = appSendUssd(_server.arg("value"), _server.arg("reply") == "1");
+        const String json = String("{\"ok\":") + (ok ? "true" : "false") +
+                            ",\"ussd\":{\"state\":\"" + appUssdState() +
+                            "\",\"text\":\"" + jsonEscape(appUssdText().c_str()) + "\"}" +
+                            (ok ? "}" : ",\"error\":\"Verifica la connessione IMS e lo stato della sessione USSD.\"}");
+        _server.send(ok ? 200 : 409, "application/json", json);
     });
     _server.on("/api/calls/dial", HTTP_POST, [this]() {
         String to = _server.arg("to");
@@ -950,6 +1256,73 @@ void WebUiServer::begin(uint16_t port) {
     _server.on("/api/calls/hangup", HTTP_POST, [this]() {
         bool ok = appHangupCall();
         _server.send(200, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":true,\"note\":\"No active call\"}");
+    });
+    _server.on("/api/vm", HTTP_GET, [this]() {
+        _server.send(200, "application/json", appVoicemail().toJson());
+    });
+    _server.on("/api/vm/config", HTTP_POST, [this]() {
+        bool en = (_server.arg("enabled") == "1" || _server.arg("enabled") == "true");
+        uint16_t maxSec = static_cast<uint16_t>(_server.arg("maxSec").toInt());
+        uint16_t autoHangup = _server.hasArg("autoHangupSec")
+            ? static_cast<uint16_t>(_server.arg("autoHangupSec").toInt())
+            : appVoicemail().config().autoHangupSec;
+        appVoicemail().saveConfig(en, maxSec ? maxSec : 30, autoHangup, _server.arg("greetingText").c_str());
+        _server.send(200, "application/json", "{\"ok\":true}");
+    });
+    _server.on("/api/vm/greeting", HTTP_POST,
+        [this]() {
+            bool ok = appVoicemail().endGreetingUpload();
+            _server.send(ok ? 200 : 400, "application/json",
+                         ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Audio troppo corto o grande (max 20s)\"}");
+        },
+        [this]() {
+            HTTPUpload &up = _server.upload();
+            if (up.status == UPLOAD_FILE_START) {
+                appVoicemail().beginGreetingUpload();
+            } else if (up.status == UPLOAD_FILE_WRITE) {
+                appVoicemail().writeGreetingChunk(up.buf, up.currentSize);
+            }
+        });
+    _server.on("/api/vm/greeting", HTTP_DELETE, [this]() {
+        appVoicemail().clearCustomGreeting();
+        _server.send(200, "application/json", "{\"ok\":true}");
+    });
+    _server.on("/api/vm/play", HTTP_GET, [this]() {
+        uint32_t id = static_cast<uint32_t>(strtoul(_server.arg("id").c_str(), nullptr, 10));
+        const VmRecord *rec = appVoicemail().findById(id);
+        if (!rec) { _server.send(404, "text/plain", "Not found"); return; }
+        char path[48];
+        VoicemailManager::recordPath(id, path, sizeof(path));
+        File f = LittleFS.open(path, "r");
+        if (!f) { _server.send(404, "text/plain", "File missing"); return; }
+        size_t samples = f.size();
+        uint8_t hdr[44];
+        VoicemailManager::buildWavHeader(static_cast<uint32_t>(samples), hdr);
+        if (_server.arg("dl") == "1") {
+            _server.sendHeader("Content-Disposition",
+                               String("attachment; filename=\"vm_") + String(id) + ".wav\"");
+        }
+        _server.setContentLength(44 + samples * 2U);
+        _server.send(200, "audio/wav", "");
+        WiFiClient client = _server.client();
+        client.write(hdr, 44);
+        uint8_t inBuf[256];
+        int16_t outBuf[256];
+        while (f.available() && client.connected()) {
+            size_t r = f.read(inBuf, sizeof(inBuf));
+            if (r == 0) break;
+            for (size_t i = 0; i < r; ++i) {
+                outBuf[i] = (rec->pt == 8) ? VoicemailManager::alawToPcm(inBuf[i])
+                                           : VoicemailManager::ulawToPcm(inBuf[i]);
+            }
+            client.write(reinterpret_cast<const uint8_t *>(outBuf), r * 2U);
+        }
+        f.close();
+    });
+    _server.on("/api/vm/delete", HTTP_POST, [this]() {
+        uint32_t id = static_cast<uint32_t>(strtoul(_server.arg("id").c_str(), nullptr, 10));
+        bool ok = appVoicemail().deleteById(id);
+        _server.send(ok ? 200 : 404, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
     });
     _server.begin(port);
     Serial.printf("[WEB] HTTP server started on port %u\n", port);
@@ -983,7 +1356,7 @@ void WebUiServer::handleApiStatus() {
     json += "\"imsi\":\"" + jsonEscape(_id.imsi) + "\",";
     json += "\"mcc\":\"" + jsonEscape(_id.mcc) + "\",";
     json += "\"mnc\":\"" + jsonEscape(_id.mnc) + "\",";
-    json += "\"smsc\":\"" + jsonEscape(_id.smsc) + "\",";
+    json += "\"smsc\":\"" + jsonEscape(_ims.effectiveSmsc(_id)) + "\",";
     json += "\"epdgFqdn\":\"" + jsonEscape(_id.epdgFqdn) + "\",";
     json += "\"imsDomain\":\"" + jsonEscape(_id.imsDomain) + "\",";
     json += "\"ip\":\"" + ipStr + "\",";
@@ -1114,21 +1487,29 @@ void WebUiServer::handleApiApdu() {
     _server.send(200, "application/json", json);
 }
 
-void WebUiServer::handleApiSms() {
+void WebUiServer::handleApiSms(bool statusOnly) {
+    const bool archiveOnly = !statusOnly && _server.arg("view") == "archive";
     String json = "{";
-    json += "\"swuState\":\"" + String(_swu.stateName()) + "\",";
-    json += "\"epdgFqdn\":\"" + jsonEscape(_swu.epdgFqdn()[0] ? _swu.epdgFqdn() : _id.epdgFqdn) + "\",";
-    json += "\"epdgIp\":\"" + _swu.epdgIp().toString() + "\",";
-    json += "\"innerIp\":\"" + _swu.innerIp().toString() + "\",";
-    json += "\"pcscfIp\":\"" + _swu.pcscfIp().toString() + "\",";
-    json += "\"imsRegistered\":" + String(_ims.isRegistered() ? "true" : "false") + ",";
-    json += "\"msisdn\":\"" + jsonEscape(_ims.msisdn()) + "\",";
-    json += "\"txCount\":" + String(_swu.txCount()) + ",";
-    json += "\"rxCount\":" + String(_swu.rxCount()) + ",";
+    if (!archiveOnly) {
+        json += String("\"enabled\":") + (_swu.wantsAutoReconnect() ? "true," : "false,");
+        json += "\"swuState\":\"" + String(_swu.stateName()) + "\",";
+        json += "\"epdgFqdn\":\"" + jsonEscape(_swu.epdgFqdn()[0] ? _swu.epdgFqdn() : _id.epdgFqdn) + "\",";
+        json += "\"epdgIp\":\"" + _swu.epdgIp().toString() + "\",";
+        json += "\"innerIp\":\"" + _swu.innerIp().toString() + "\",";
+        json += "\"pcscfIp\":\"" + _swu.pcscfIp().toString() + "\",";
+        json += "\"imsRegistered\":" + String(_ims.isRegistered() ? "true" : "false") + ",";
+        json += "\"msisdn\":\"" + jsonEscape(_ims.msisdn()) + "\",";
+        json += "\"txCount\":" + String(_swu.txCount()) + ",";
+        json += "\"rxCount\":" + String(_swu.rxCount()) + ",";
+        json += "\"lastError\":\"" + jsonEscape(_swu.lastError()) + "\"";
+        if (statusOnly) {
+            _server.send(200, "application/json", json + "}");
+            return;
+        }
+        json += ",\"diagInfo\":\"" + jsonEscape(_swu.diagInfo()) + "\",";
+    }
     json += "\"storageMounted\":" + String(_smsStore.isMounted() ? "true" : "false") + ",";
     json += "\"storedCount\":" + String(_smsStore.count()) + ",";
-    json += "\"diagInfo\":\"" + jsonEscape(_swu.diagInfo()) + "\",";
-    json += "\"lastError\":\"" + jsonEscape(_swu.lastError()) + "\",";
     json += "\"messages\":[";
     for (size_t i = 0; i < _smsStore.count(); ++i) {
         const SmsRecord &r = _smsStore.at(i);
@@ -1147,12 +1528,15 @@ void WebUiServer::handleApiSms() {
 void WebUiServer::handleApiVowifiStart() {
     String epdg = _server.arg("epdg");
     uint16_t port = static_cast<uint16_t>(_server.arg("port").toInt());
-    _sim.loadIdentity(_id); // Refresh SIM PLMN on every start to select/create this device's profile.
-    CarrierProfile prof = _carriers.resolveOrCreate(_id.mcc, _id.mnc);
-    _ims.setCarrierProfile(prof);
-    if (port != 4500 && port != 500) port = prof.initPort;
-    bool ok = _swu.start(_id, epdg.length() > 0 ? epdg.c_str() : nullptr, port, &prof);
+    epdg.trim();
+    if (epdg.length() > 79 || strspn(epdg.c_str(), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != epdg.length()) {
+        _server.send(400, "application/json", "{\"ok\":false,\"error\":\"Nome ePDG non valido.\"}");
+        return;
+    }
+    bool ok = appSetVowifi(true, epdg.c_str(), port);
+    const CarrierProfile prof = _carriers.resolve(_id.mcc, _id.mnc);
     String json = "{\"ok\":" + String(ok ? "true" : "false") +
+                  ",\"enabled\":true" +
                   ",\"state\":\"" + String(_swu.stateName()) + "\"" +
                   ",\"profile\":\"" + jsonEscape(prof.name) + "\"" +
                   ",\"epdgIp\":\"" + _swu.epdgIp().toString() + "\"" +
@@ -1161,7 +1545,7 @@ void WebUiServer::handleApiVowifiStart() {
 }
 
 void WebUiServer::handleApiVowifiStop() {
-    _swu.stop();
+    appSetVowifi(false, nullptr, 0);
     _server.send(200, "application/json", "{\"ok\":true,\"state\":\"IDLE\"}");
 }
 
@@ -1170,9 +1554,7 @@ void WebUiServer::handleApiSmsSend() {
     String text = _server.arg("text");
     String smscArg = _server.arg("smsc");
     smscArg.trim();
-    if (smscArg.length() > 0) {
-        snprintf(_id.smsc, sizeof(_id.smsc), "%s", smscArg.c_str());
-    }
+    const char *smsc = smscArg.length() ? smscArg.c_str() : _ims.effectiveSmsc(_id);
     if (to.length() == 0 || text.length() == 0) {
         _server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing to or text\"}");
         return;
@@ -1181,7 +1563,7 @@ void WebUiServer::handleApiSmsSend() {
     uint8_t rpdu[240];
     size_t rpLen = 0;
     bool ok = SmsTpdu::encodeRpDataMo(_rpMsgRef++, _tpMsgRef++,
-                                      _id.smsc, to.c_str(), text.c_str(),
+                                      smsc, to.c_str(), text.c_str(),
                                       rpdu, sizeof(rpdu), rpLen);
     if (!ok) {
         _server.send(400, "application/json", "{\"ok\":false,\"error\":\"RP-DATA encode failed\"}");
@@ -1197,9 +1579,9 @@ void WebUiServer::handleApiSmsSend() {
 
     bool sentOverIms = false;
     if (_ims.isRegistered() && _swu.state() == SwuState::TUNNEL_UP) {
-        static uint8_t sipMsg[1024];
+        static uint8_t sipMsg[1300];
         String innerStr = _swu.innerIp().toString();
-        size_t sipLen = _ims.buildSmsMessage(_id, innerStr.c_str(), rpdu, rpLen, sipMsg, sizeof(sipMsg));
+        size_t sipLen = _ims.buildSmsMessage(_id, innerStr.c_str(), smsc, rpdu, rpLen, sipMsg, sizeof(sipMsg));
         if (sipLen > 0) {
             extern bool appSendSipPayload(const uint8_t *payload, size_t len);
             sentOverIms = appSendSipPayload(sipMsg, sipLen);
@@ -1250,7 +1632,8 @@ void WebUiServer::handleApiCarriers() {
                 "\",\"securityClientAlg\":\"" + jsonEscape(c.securityClientAlg) +
                 "\",\"securityClientEalg\":\"" + jsonEscape(c.securityClientEalg) +
                 "\",\"secAgreeOnInitialRegister\":" + String(c.secAgreeOnInitialRegister ? "true" : "false") +
-                ",\"smsTargetUri\":\"" + jsonEscape(c.smsTargetUri) + "\"}";
+                ",\"smsTargetUri\":\"" + jsonEscape(c.smsTargetUri) +
+                "\",\"smscOverride\":\"" + jsonEscape(c.smscOverride) + "\"}";
     }
     json += "]}";
     _server.send(200, "application/json", json);
@@ -1284,6 +1667,18 @@ void WebUiServer::handleApiCarriersSave() {
     snprintf(p.securityClientEalg, sizeof(p.securityClientEalg), "%s", _server.arg("securityClientEalg").c_str());
     p.secAgreeOnInitialRegister = (_server.arg("secAgreeOnInitialRegister") == "1" || _server.arg("secAgreeOnInitialRegister") == "true");
     snprintf(p.smsTargetUri, sizeof(p.smsTargetUri), "%s", _server.arg("smsTargetUri").c_str());
+    if (_server.hasArg("smscOverride")) {
+        String smsc = _server.arg("smscOverride");
+        smsc.trim();
+        const char *digits = smsc.c_str();
+        if (*digits == '+') ++digits;
+        if (smsc.length() >= sizeof(p.smscOverride) ||
+            (smsc.length() && (!*digits || strspn(digits, "0123456789") != strlen(digits)))) {
+            _server.send(400, "application/json", "{\"ok\":false,\"error\":\"SMSC non valido. Usa cifre con un + iniziale facoltativo.\"}");
+            return;
+        }
+        snprintf(p.smscOverride, sizeof(p.smscOverride), "%s", smsc.c_str());
+    }
 
     bool ok = _carriers.upsert(p);
     _server.send(ok ? 200 : 400, "application/json",

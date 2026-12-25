@@ -323,6 +323,7 @@ bool decodeSmsDeliver(const uint8_t *tpdu, size_t tpduLen, DecodedSms &out) {
     if (!tpdu || tpduLen < 12) return false;
     size_t pos = 0;
     uint8_t firstOctet = tpdu[pos++];
+    if ((firstOctet & 0x03) != 0) return false; // TP-MTI must identify SMS-DELIVER.
     out.hasUdh = (firstOctet & 0x40) != 0;
 
     // Originating Address (length in digits).
@@ -361,10 +362,13 @@ bool decodeSmsDeliver(const uint8_t *tpdu, size_t tpduLen, DecodedSms &out) {
 
     // Determine alphabet from DCS bits 3..2 (general data coding).
     uint8_t alphabet = (out.dcs >> 2) & 0x03;
+    const size_t userDataBytes = alphabet == 0 ? (static_cast<size_t>(udl) * 7 + 7) / 8 : udl;
+    if (userDataBytes > rem || (out.hasUdh && userDataBytes == 0)) return false;
+    rem = userDataBytes;
     size_t udhBytes = 0;
-    if (out.hasUdh && rem > 0) {
+    if (out.hasUdh) {
         udhBytes = static_cast<size_t>(ud[0]) + 1;
-        if (udhBytes > rem) udhBytes = rem;
+        if (udhBytes > rem) return false;
     }
 
     if (alphabet == 0x00) {
@@ -419,7 +423,17 @@ bool decodeRpDataMt(const uint8_t *rpdu, size_t rpduLen, DecodedSms &out) {
     if (pos >= rpduLen) return false;
     uint8_t udLen = rpdu[pos++];
     if (pos + udLen > rpduLen) return false;
-    return decodeSmsDeliver(rpdu + pos, udLen, out);
+    if (!decodeSmsDeliver(rpdu + pos, udLen, out)) return false;
+
+    // The SMS-DELIVER contains the original timestamp, sender, payload and
+    // any UDH. RP and SIP references can change when it is delivered again.
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = pos; i < pos + udLen; ++i) {
+        hash ^= rpdu[i];
+        hash *= 1099511628211ULL;
+    }
+    out.deliveryFingerprint = hash ? hash : 1;
+    return true;
 }
 
 bool encodeRpDataMo(uint8_t rpMsgRef, uint8_t tpMsgRef,

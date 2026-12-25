@@ -184,6 +184,15 @@ void SwuIkeClient::setError(const char *msg) {
 
 void SwuIkeClient::setDiag(const char *msg) {
     if (!msg || !msg[0]) return;
+    const size_t len = strlen(msg);
+    if (!_diagHistoryFull && len + 1 < sizeof(_diagHistory) - _diagHistoryLength) {
+        memcpy(_diagHistory + _diagHistoryLength, msg, len);
+        _diagHistoryLength += len;
+        _diagHistory[_diagHistoryLength++] = '\n';
+        _diagHistory[_diagHistoryLength] = '\0';
+    } else {
+        _diagHistoryFull = true;
+    }
     size_t cur = strlen(_diagInfo);
     if (cur == 0) {
         snprintf(_diagInfo, sizeof(_diagInfo), "%s", msg);
@@ -979,6 +988,7 @@ void SwuIkeClient::handleIkeAuthReply(const uint8_t *plain, size_t plainLen, uin
     if (_innerIp != IPAddress(0, 0, 0, 0)) {
         deriveChildSaKeys();
         _state = SwuState::TUNNEL_UP;
+        _lastRxMs = millis();
         char d[128];
         snprintf(d, sizeof(d), "TUNNEL_UP inner=%s pcscf=%s spiOut=%08lX",
                  _innerIp.toString().c_str(), _pcscfIp.toString().c_str(),
@@ -1128,12 +1138,31 @@ bool SwuIkeClient::sendEspInnerUdp(const IPAddress &dstIp, uint16_t dstPort, uin
     pkt[16] = dstIp[0];    pkt[17] = dstIp[1];    pkt[18] = dstIp[2];    pkt[19] = dstIp[3];
     putBe16(pkt + 10, ipChecksum(pkt, 20));
 
-    // UDP header (8 bytes, checksum 0 is valid in IPv4)
+    // UDP header (8 bytes) with full IPv4 pseudo-header checksum
     putBe16(pkt + 20, srcPort);
     putBe16(pkt + 22, dstPort);
     putBe16(pkt + 24, static_cast<uint16_t>(udpLen));
     putBe16(pkt + 26, 0);
     memcpy(pkt + 28, payload, payloadLen);
+    {
+        uint32_t sum = 0;
+        // IPv4 pseudo-header: srcIp, dstIp, zero, proto(17), udpLen
+        sum += static_cast<uint32_t>((pkt[12] << 8) | pkt[13]);
+        sum += static_cast<uint32_t>((pkt[14] << 8) | pkt[15]);
+        sum += static_cast<uint32_t>((pkt[16] << 8) | pkt[17]);
+        sum += static_cast<uint32_t>((pkt[18] << 8) | pkt[19]);
+        sum += 17U;
+        sum += static_cast<uint32_t>(udpLen);
+        for (size_t i = 0; i < udpLen; i += 2) {
+            uint16_t w = static_cast<uint16_t>(pkt[20 + i] << 8);
+            if (i + 1 < udpLen) w |= pkt[20 + i + 1];
+            sum += w;
+        }
+        while (sum >> 16) sum = (sum & 0xFFFFU) + (sum >> 16);
+        uint16_t csum = static_cast<uint16_t>(~sum & 0xFFFFU);
+        if (csum == 0) csum = 0xFFFFU;
+        putBe16(pkt + 26, csum);
+    }
 
     return sendEspInnerPacket(pkt, ipLen);
 }
@@ -1152,6 +1181,7 @@ void SwuIkeClient::handleIncomingEspPacket(const uint8_t *buf, size_t len) {
         if (!hmacSha256(_keys.espIntegIn, _keys.espIntegKeyLen, buf, authLen, calc)) return;
     }
     if (memcmp(calc, buf + authLen, icvLen) != 0) return;
+    _lastRxMs = millis();
 
     const size_t encLen = authLen - 24;
     if (encLen == 0 || (encLen % 16) != 0 || encLen > 1480) return;
@@ -1186,13 +1216,15 @@ bool SwuIkeClient::start(const SimIdentity &id, const char *epdgOverride, uint16
     _id = id;
     _profile = profile ? *profile : CarrierProfile{};
     _lastError[0] = '\0';
-    _diagInfo[0] = '\0';
     _rxCount = 0;
     _txCount = 0;
     _retries = 0;
     _nrLen = 0;
     _autoReconnect = true;
     _lastRxMs = millis();
+    _dpdPending = false;
+    _innerIp = IPAddress();
+    _pcscfIp = IPAddress();
 
     if (WiFi.status() != WL_CONNECTED) {
         setError("Wi-Fi not connected");
@@ -1276,7 +1308,6 @@ void SwuIkeClient::stop() {
     _innerIp = IPAddress(0, 0, 0, 0);
     _pcscfIp = IPAddress(0, 0, 0, 0);
     _lastError[0] = '\0';
-    _diagInfo[0] = '\0';
 }
 
 void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
@@ -1385,8 +1416,13 @@ void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
             uint8_t plain[128];
             size_t plainLen = 0;
             if (decryptSkPayload(buf, len, innerNext, plain, sizeof(plain), plainLen)) {
+                _lastRxMs = millis();
                 static const uint8_t kEmpty[1] = {0};
                 encryptAndSendIke(37, 0x28, reqMsgId, kPayloadNone, kEmpty, 0);
+                if (innerNext == 42) { // IKEv2 Delete payload
+                    setError("Watchdog: ePDG closed the security association");
+                    return;
+                }
                 char d[64];
                 snprintf(d, sizeof(d), "DPD reply 0x28 id=%lu in=%u len=%u",
                          static_cast<unsigned long>(reqMsgId), innerNext, static_cast<unsigned>(plainLen));
@@ -1398,16 +1434,25 @@ void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
                 setDiag(d);
             }
         } else {
-            char d[48];
-            snprintf(d, sizeof(d), "INFO rsp fl=%02X id=%lu",
-                     flags, static_cast<unsigned long>(reqMsgId));
-            setDiag(d);
+            uint8_t innerNext = 0;
+            uint8_t plain[128];
+            size_t plainLen = 0;
+            if (_dpdPending && reqMsgId == _msgId &&
+                decryptSkPayload(buf, len, innerNext, plain, sizeof(plain), plainLen)) {
+                _dpdPending = false;
+                _lastRxMs = millis();
+                setDiag("Watchdog: ePDG answered DPD");
+            }
         }
     }
 }
 
 void SwuIkeClient::poll() {
     if (_state == SwuState::IDLE || _state == SwuState::ERROR) return;
+    if (WiFi.status() != WL_CONNECTED) {
+        setError("Watchdog: Wi-Fi disconnected");
+        return;
+    }
 
     int pktSize500 = _udp500.parsePacket();
     if (pktSize500 > 0) {
@@ -1415,7 +1460,6 @@ void SwuIkeClient::poll() {
         int n = _udp500.read(buf, sizeof(buf));
         if (n > 0) {
             _lastActivityMs = millis();
-            _lastRxMs = _lastActivityMs;
             handleIncomingPacket(buf, static_cast<size_t>(n));
         }
     }
@@ -1425,7 +1469,6 @@ void SwuIkeClient::poll() {
         int n = _udp4500.read(buf, sizeof(buf));
         if (n > 1) {
             _lastActivityMs = millis();
-            _lastRxMs = _lastActivityMs;
             bool isNonEsp = (n >= 4 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0);
             if (!isNonEsp && _state == SwuState::TUNNEL_UP) {
                 _rxCount++;
@@ -1468,10 +1511,23 @@ void SwuIkeClient::poll() {
                 _state == SwuState::IKE_AUTH_SEND_FINAL) &&
                (now - _lastActivityMs) > 10000) {
         setError("Timeout waiting for IKE_AUTH response from ePDG");
-    } else if (_state == SwuState::TUNNEL_UP && _lastRxMs > 0 && (now - _lastRxMs) > 65000) {
-        setError("Tunnel stalled (no RX for 65s); auto-reconnect pending");
-    } else if (_state == SwuState::TUNNEL_UP && (now - _lastKeepaliveMs) > 20000) {
-        sendNatKeepalive();
-        _lastKeepaliveMs = now;
+    } else if (_state == SwuState::TUNNEL_UP) {
+        if (_dpdPending && now - _dpdSentMs >= 15000) {
+            setError("Watchdog: ePDG DPD timeout");
+            return;
+        }
+        if (!_dpdPending && now - _lastRxMs >= 45000) {
+            static const uint8_t empty = 0;
+            if (!encryptAndSendIke(37, kFlagsInitiator, ++_msgId, kPayloadNone, &empty, 0)) {
+                setError("Watchdog: could not send DPD");
+                return;
+            }
+            _dpdPending = true;
+            _dpdSentMs = now;
+        }
+        if (now - _lastKeepaliveMs > 20000) {
+            sendNatKeepalive();
+            _lastKeepaliveMs = now;
+        }
     }
 }

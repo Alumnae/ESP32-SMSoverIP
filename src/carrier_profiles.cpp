@@ -9,6 +9,13 @@ namespace {
 
 struct KnownPlmn { const char *mcc; const char *mnc; const char *name; };
 
+void applyVoxiSmsDefaults(CarrierProfile &profile) {
+    if (strcmp(profile.mcc, "234") != 0 ||
+        (strcmp(profile.mnc, "15") != 0 && strcmp(profile.mnc, "015") != 0)) return;
+    snprintf(profile.smscOverride, sizeof(profile.smscOverride), "+447785016005");
+    snprintf(profile.smsTargetUri, sizeof(profile.smsTargetUri), "tel:+447785016005");
+}
+
 // Broad identification catalog assembled from the repository's carrier reference
 // data and common home PLMNs. These entries use the generic 3GPP defaults until
 // an operator-specific override is saved on the device.
@@ -93,6 +100,7 @@ void CarrierProfileManager::seedKnownCatalog() {
         snprintf(p.mcc, sizeof(p.mcc), "%s", known.mcc);
         snprintf(p.mnc, sizeof(p.mnc), "%s", known.mnc);
         snprintf(p.name, sizeof(p.name), "%s", known.name);
+        applyVoxiSmsDefaults(p);
         _items[_count++] = p;
         changed = true;
     }
@@ -103,16 +111,17 @@ bool CarrierProfileManager::load() {
     File f = LittleFS.open(kPath, "r");
     if (!f) return false;
     _count = 0;
+    bool migrated = false;
 
     while (f.available() && _count < CARRIER_PROFILES_MAX) {
         String line = f.readStringUntil('\n');
-        line.trim();
+        if (line.endsWith("\r")) line.remove(line.length() - 1);
         if (line.length() == 0) continue;
 
-        String parts[17];
+        String parts[18];
         int n = 0;
         int start = 0;
-        while (n < 17) {
+        while (n < 18) {
             int tab = line.indexOf('\t', start);
             if (tab < 0) {
                 parts[n++] = line.substring(start);
@@ -144,8 +153,15 @@ bool CarrierProfileManager::load() {
         if (n >= 15 && parts[14].length()) snprintf(p.securityClientEalg, sizeof(p.securityClientEalg), "%s", parts[14].c_str());
         if (n >= 16) p.secAgreeOnInitialRegister = (parts[15] == "1");
         if (n >= 17) snprintf(p.smsTargetUri, sizeof(p.smsTargetUri), "%s", parts[16].c_str());
+        if (n >= 18) {
+            snprintf(p.smscOverride, sizeof(p.smscOverride), "%s", parts[17].c_str());
+        } else {
+            applyVoxiSmsDefaults(p);
+            if (p.smscOverride[0]) migrated = true;
+        }
     }
     f.close();
+    if (migrated && !save()) Serial.println("[CARRIERS] Could not persist VOXI SMS defaults");
     return true;
 }
 
@@ -155,12 +171,12 @@ bool CarrierProfileManager::save() const {
     if (!f) return false;
     for (size_t i = 0; i < _count; ++i) {
         const CarrierProfile &p = _items[i];
-        f.printf("%s\t%s\t%s\t%s\t%s\t%s\t%u\t%d\t%d\t%d\t%u\t%s\t%s\t%s\t%s\t%d\t%s\n",
+        f.printf("%s\t%s\t%s\t%s\t%s\t%s\t%u\t%d\t%d\t%d\t%u\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
                  p.mcc, p.mnc, p.name, p.epdgFqdn, p.imsDomain, p.apn,
                  p.initPort, p.useCertReq ? 1 : 0, p.useEapOnly ? 1 : 0,
                  p.useInitialContact ? 1 : 0, p.pcscfAttrType, p.pcscfOverride,
                  p.paniNodeId, p.securityClientAlg, p.securityClientEalg,
-                 p.secAgreeOnInitialRegister ? 1 : 0, p.smsTargetUri);
+                 p.secAgreeOnInitialRegister ? 1 : 0, p.smsTargetUri, p.smscOverride);
     }
     f.close();
     return true;

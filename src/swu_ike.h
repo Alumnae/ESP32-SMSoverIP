@@ -73,6 +73,13 @@ public:
     const IPAddress &pcscfIp() const { return _pcscfIp; }
     const char *lastError() const { return _lastError; }
     const char *diagInfo() const { return _diagInfo; }
+    const char *diagHistory() const { return _diagHistory; }
+    bool diagHistoryFull() const { return _diagHistoryFull; }
+    void clearDiagHistory() {
+        _diagInfo[0] = _diagHistory[0] = '\0';
+        _diagHistoryLength = 0;
+        _diagHistoryFull = false;
+    }
     uint32_t rxCount() const { return _rxCount; }
     uint32_t txCount() const { return _txCount; }
 
@@ -136,6 +143,7 @@ public:
     void setInnerPacketCallback(InnerPacketCallback cb) { _innerCb = cb; }
     void appendDiag(const char *msg) { setDiag(msg); }
     bool wantsAutoReconnect() const { return _autoReconnect; }
+    void requestReconnect(const char *reason) { if (_autoReconnect) setError(reason); }
     uint32_t lastRxMs() const { return _lastRxMs; }
 
 private:
@@ -152,6 +160,9 @@ private:
     IPAddress _pcscfIp;
     char _lastError[96] = {0};
     char _diagInfo[384] = {0};
+    char _diagHistory[32 * 1024] = {0};
+    size_t _diagHistoryLength = 0;
+    bool _diagHistoryFull = false;
 
     uint8_t _spiI[8] = {0};
     uint8_t _spiR[8] = {0};
@@ -169,6 +180,8 @@ private:
 
     uint32_t _lastActivityMs = 0;
     uint32_t _lastRxMs = 0;
+    uint32_t _dpdSentMs = 0;
+    bool _dpdPending = false;
     uint32_t _lastKeepaliveMs = 0;
     bool _autoReconnect = false;
     uint32_t _txCount = 0;

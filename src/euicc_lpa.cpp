@@ -134,7 +134,7 @@ bool EuiccLpa::selectIsdR(uint16_t &sw) {
     memcpy(cmd + 5, kIsdRAid, sizeof(kIsdRAid));
 
     tmpLen = 0;
-    if (_sim.transceiveApdu(cmd, sizeof(cmd), tmp, sizeof(tmp), tmpLen, sw) && sw == 0x9000) {
+    if (_sim.transceiveApdu(cmd, sizeof(cmd), nullptr, 0, tmpLen, sw) && sw == 0x9000) {
         _channel = ch;
         return true;
     }
@@ -265,7 +265,14 @@ bool EuiccLpa::getProfilesInfo(EuiccInfo &info) {
     uint16_t sw = 0;
     bool ok = es10StoreData(kReq, sizeof(kReq), resp, kBufSize, respLen, sw);
     if (!ok || sw != 0x9000) {
-        snprintf(info.lastError, sizeof(info.lastError), "GetProfilesInfo failed SW=%04X", sw);
+        if (!ok && (sw >> 8) == 0x61) {
+            snprintf(info.lastError, sizeof(info.lastError),
+                     "GetProfilesInfo: incomplete GET RESPONSE SW=%04X (%u bytes)", sw,
+                     static_cast<unsigned>(respLen));
+        } else {
+            snprintf(info.lastError, sizeof(info.lastError), "GetProfilesInfo failed SW=%04X (%u bytes)",
+                     sw, static_cast<unsigned>(respLen));
+        }
         free(resp);
         return false;
     }

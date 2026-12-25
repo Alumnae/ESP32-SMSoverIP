@@ -9,6 +9,7 @@ struct DecodedSms {
     uint8_t tpduRef = 0;
     uint8_t dcs = 0;
     bool hasUdh = false;
+    uint64_t deliveryFingerprint = 0;
     char smsc[24] = {0};
     char sender[24] = {0};
     char timestamp[24] = {0}; // YYYY-MM-DD HH:MM:SS

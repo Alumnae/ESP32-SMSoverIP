@@ -10,6 +10,7 @@ struct SmsRecord {
     uint32_t id = 0;
     bool outgoing = false;  // false=RX, true=TX
     bool delivered = false; // true=RX received or TX sent over IMS; false=TX encoded/queued
+    uint64_t deliveryFingerprint = 0;
     char peer[24] = {0};
     char timestamp[24] = {0};
     char text[384] = {0};
@@ -20,7 +21,9 @@ public:
     bool begin();
 
     uint32_t add(bool outgoing, bool delivered,
-                 const char *peer, const char *timestamp, const char *text);
+                 const char *peer, const char *timestamp, const char *text,
+                 uint64_t deliveryFingerprint = 0);
+    bool hasReceived(uint64_t deliveryFingerprint) const;
     bool removeById(uint32_t id);
     bool clear();
 

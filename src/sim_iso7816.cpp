@@ -275,16 +275,22 @@ bool SimIso7816::transceiveApdu(const uint8_t *cmd, size_t cmdLen,
     sw = 0;
     if (!_powered || !cmd || cmdLen < 4) return false;
 
-    uint8_t cla = cmd[0];
+    const uint8_t originalCla = cmd[0];
+    const uint8_t responseCla = originalCla & ((originalCla & 0x40) ? 0x4F : 0x03);
+    uint8_t cla = originalCla;
     uint8_t ins = cmd[1];
     uint8_t p1 = cmd[2];
     uint8_t p2 = cmd[3];
     uint8_t p3 = (cmdLen >= 5) ? cmd[4] : 0x00;
     const uint8_t *data = (cmdLen > 5) ? (cmd + 5) : nullptr;
     size_t lc = (cmdLen > 5) ? p3 : 0;
+    if (data && (lc == 0 || cmdLen - 5 < lc)) return false;
+    size_t receivedTotal = 0;
+    bool sendingGetResponse = false;
+    const uint64_t exchangeDeadlineUs = nowUs() + 16000000ULL;
 
     // Retry loop for 0x6C XX (wrong Le) or chained 0x61 XX (GET RESPONSE).
-    for (int depth = 0; depth < 32; ++depth) {
+    for (int depth = 0; depth < 64 && nowUs() < exchangeDeadlineUs; ++depth) {
         // Send 5-byte T=0 command header (single UART burst like 9eSIM eLPA).
         uint8_t hdr[5] = {cla, ins, p1, p2, p3};
         if (g_simUart && SIM_IO_TX_GPIO >= 0) {
@@ -300,14 +306,16 @@ bool SimIso7816::transceiveApdu(const uint8_t *cmd, size_t cmdLen,
         }
 
         size_t sent = 0;
-        size_t expectedRx = (lc == 0 && cmdLen >= 5) ? (p3 == 0 ? 256 : p3) : 0;
+        const size_t expectedRx = (lc == 0 && cmdLen >= 5) ? (p3 == 0 ? 256 : p3) : 0;
+        size_t receivedThisBlock = 0;
+        const size_t blockStart = receivedTotal;
         bool done = false;
         // A card can stretch processing with NULL procedure bytes (0x60), but
         // it must not hold the web request forever if it gets stuck.
         const uint64_t procedureDeadlineUs = nowUs() + 10000000ULL;
 
         while (!done) {
-            if (nowUs() >= procedureDeadlineUs) {
+            if (nowUs() >= procedureDeadlineUs || nowUs() >= exchangeDeadlineUs) {
                 Serial.printf("[APDU] procedure timeout ins=%02X depth=%d sent=%u\n",
                               ins, depth, static_cast<unsigned>(sent));
                 return false;
@@ -333,7 +341,9 @@ bool SimIso7816::transceiveApdu(const uint8_t *cmd, size_t cmdLen,
                 sw = static_cast<uint16_t>((static_cast<uint16_t>(proc) << 8) | sw2);
 
                 if (proc == 0x61) {
-                    // GET RESPONSE using the same CLA (critical for eUICC 80 E2 -> 80 C0!).
+                    // GET RESPONSE uses the interindustry CLA on the same logical channel.
+                    if (!sendingGetResponse) cla = responseCla;
+                    sendingGetResponse = true;
                     ins = 0xC0;
                     p1 = 0x00;
                     p2 = 0x00;
@@ -341,17 +351,26 @@ bool SimIso7816::transceiveApdu(const uint8_t *cmd, size_t cmdLen,
                     data = nullptr;
                     lc = 0;
                     cmdLen = 5;
-                    expectedRx = (sw2 == 0) ? 256 : sw2;
+                    done = true;
+                    break;
+                }
+                // Some cards use the proprietary class for GET RESPONSE.
+                // Only retry on explicit rejection of the class or instruction.
+                if (sendingGetResponse && cla != originalCla && (sw == 0x6E00 || sw == 0x6D00) &&
+                    receivedThisBlock == 0) {
+                    cla = originalCla;
                     done = true;
                     break;
                 }
                 if (proc == 0x6C && lc == 0) {
                     // Resend command with exact Le = SW2.
+                    receivedTotal = blockStart;
+                    if (outLen > blockStart) outLen = blockStart;
                     p3 = sw2;
                     done = true;
                     break;
                 }
-                return true;
+                return !outData || receivedTotal <= outMax;
             }
 
             if (proc == ins) {
@@ -371,25 +390,27 @@ bool SimIso7816::transceiveApdu(const uint8_t *cmd, size_t cmdLen,
                         while (sent < lc) txByte(data[sent++]);
                     }
                 } else {
-                    while (outLen < expectedRx) {
+                    while (receivedThisBlock < expectedRx) {
                         uint8_t rx = 0;
-                        if (!rxByte(rx, 500)) return false;
+                        if (nowUs() >= exchangeDeadlineUs || !rxByte(rx, 500)) return false;
                         if (outData && outLen < outMax) {
-                            outData[outLen] = rx;
+                            outData[outLen++] = rx;
                         }
-                        outLen++;
+                        ++receivedThisBlock;
+                        ++receivedTotal;
                     }
                 }
             } else if (proc == static_cast<uint8_t>(~ins)) {
                 if (data && sent < lc) {
                     txByte(data[sent++]);
-                } else if (outLen < expectedRx) {
+                } else if (receivedThisBlock < expectedRx) {
                     uint8_t rx = 0;
                     if (!rxByte(rx, 500)) return false;
                     if (outData && outLen < outMax) {
-                        outData[outLen] = rx;
+                        outData[outLen++] = rx;
                     }
-                    outLen++;
+                    ++receivedThisBlock;
+                    ++receivedTotal;
                 }
             } else {
                 Serial.printf("[APDU] unexpected proc byte %02X (ins=%02X)\n", proc, ins);
@@ -397,11 +418,10 @@ bool SimIso7816::transceiveApdu(const uint8_t *cmd, size_t cmdLen,
             }
         }
 
-        if (sw != 0 && (sw >> 8) != 0x61 && (sw >> 8) != 0x6C) {
-            return true;
-        }
     }
 
+    Serial.printf("[APDU] response chain incomplete ins=%02X SW=%04X bytes=%u\n",
+                  ins, sw, static_cast<unsigned>(receivedTotal));
     return false;
 }
 
@@ -411,9 +431,8 @@ bool SimIso7816::selectFile(uint16_t fid, uint16_t &sw) {
         static_cast<uint8_t>(fid >> 8),
         static_cast<uint8_t>(fid & 0xFF)
     };
-    uint8_t resp[128] = {0};
     size_t respLen = 0;
-    return transceiveApdu(cmd, sizeof(cmd), resp, sizeof(resp), respLen, sw) &&
+    return transceiveApdu(cmd, sizeof(cmd), nullptr, 0, respLen, sw) &&
            ((sw == 0x9000) || ((sw >> 8) == 0x61) || ((sw >> 8) == 0x9F));
 }
 
