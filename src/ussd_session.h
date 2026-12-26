@@ -7,7 +7,7 @@ public:
     using Send = bool (*)(const uint8_t *, size_t);
 
     bool start(const String &code, const char *identity, const char *domain, const char *ip,
-               unsigned port, const char *route, const char *verify, Send send);
+               unsigned port, const char *route, const char *verify, Send send, bool useTcp = false);
     bool reply(const String &input, Send send);
     bool handle(const char *sip, Send send);
     void poll(Send send);
@@ -22,6 +22,7 @@ private:
     unsigned _cseq = 1;
     unsigned _infoCseq = 0;
     unsigned _port = 5060;
+    bool _useTcp = false;
     String _id, _from, _to, _target, _route, _ip, _verify, _inviteBranch, _text;
 
     bool transmit(const char *method, const String &body, const char *contentType,

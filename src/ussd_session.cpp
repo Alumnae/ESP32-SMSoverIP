@@ -46,8 +46,8 @@ bool UssdSession::transmit(const char *method, const String &body, const char *c
     String request;
     if (!request.reserve(1300)) return false;
     request += String(method) + " " + _target + " SIP/2.0\r\n";
-    request += "Via: SIP/2.0/UDP " + _ip + ":" + String(_port) + ";branch=" + branch;
-    if (_verify.isEmpty()) request += ";rport";
+    request += String("Via: SIP/2.0/") + (_useTcp ? "TCP " : "UDP ") + _ip + ":" + String(_port) + ";branch=" + branch;
+    if (_verify.isEmpty() && !_useTcp) request += ";rport";
     request += "\r\nMax-Forwards: 70\r\n";
     if (!_route.isEmpty()) request += "Route: " + _route + "\r\n";
     request += "From: " + _from + "\r\nTo: " + _to + "\r\nCall-ID: " + _id + "\r\n";
@@ -58,12 +58,12 @@ bool UssdSession::transmit(const char *method, const String &body, const char *c
     request += extra;
     if (*contentType) request += String("Content-Type: ") + contentType + "\r\n";
     request += "Content-Length: " + String(body.length()) + "\r\n\r\n" + body;
-    return request.length() <= 1350 &&
+    return request.length() <= 2048 &&
            send(reinterpret_cast<const uint8_t *>(request.c_str()), request.length());
 }
 
 bool UssdSession::start(const String &code, const char *identity, const char *domain, const char *ip,
-                        unsigned port, const char *route, const char *verify, Send send) {
+                        unsigned port, const char *route, const char *verify, Send send, bool useTcp) {
     if (_phase == Phase::Invite || _phase == Phase::Active || _phase == Phase::Prompt) return false;
     if (code.length() < 3 || code.length() > 40 || !code.endsWith("#") ||
         (code[0] != '*' && code[0] != '#') ||
@@ -79,6 +79,7 @@ bool UssdSession::start(const String &code, const char *identity, const char *do
     _to = "<" + _target + ">";
     _ip = ip;
     _port = port;
+    _useTcp = useTcp;
     _route = route;
     _verify = verify;
     _id = String("ussd-") + String(esp_random(), HEX) + String(esp_random(), HEX) + "@" + _ip;
@@ -88,7 +89,8 @@ bool UssdSession::start(const String &code, const char *identity, const char *do
     const String body = "--ussi\r\nContent-Type: application/sdp\r\n\r\nv=0\r\no=- 1 1 IN IP4 " + _ip +
                         "\r\ns=-\r\nc=IN IP4 " + _ip + "\r\nt=0 0\r\nm=audio 0 RTP/AVP 0\r\n"
                         "--ussi\r\nContent-Type: " + kType + "\r\n\r\n" + xmlBody(code) + "\r\n--ussi--\r\n";
-    const String extra = "Contact: <sip:" + String(identity) + "@" + _ip + ":" + String(port) + ">\r\n"
+    const String extra = "Contact: <sip:" + String(identity) + "@" + _ip + ":" + String(port) +
+                         (_useTcp ? ";transport=tcp" : "") + ">\r\n"
                          "Recv-Info: g.3gpp.ussd\r\n"
                          "Accept: application/sdp, application/vnd.3gpp.ussd+xml\r\n"
                          "Accept-Contact: *;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"\r\n"

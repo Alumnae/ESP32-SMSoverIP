@@ -46,6 +46,9 @@ public:
 
     // Cold reset and ATR read (ISO 7816-3 T=0).
     bool resetAndReadAtr(SimIdentity &id);
+    const char *lastDiag() const { return _lastDiag; }
+    uint32_t clkHz() const { return _clkHz; }
+    uint32_t baudRate() const { return _baud; }
 
     // Raw APDU exchange with T=0 procedure byte handling (0x60/0x61/0x6C/ACK).
     // If outData is nullptr or outMax is too small, returns false.
@@ -74,9 +77,11 @@ private:
     int _vccEnPin;
     bool _vccActiveHigh;
     uint32_t _clkHz = 3571200UL;
+    uint32_t _baud = 9600UL;
     uint32_t _etuUs = 104;
     bool _inverse = false;
     bool _powered = false;
+    char _lastDiag[160] = {0};
 
     static constexpr int kLedcChannel = 0;
 

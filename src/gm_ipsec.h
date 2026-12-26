@@ -31,8 +31,9 @@ struct GmIpsecSa {
     mutable uint32_t lastSpi = 0;
     mutable uint16_t lastEnc = 0;
 
-    // Minimal passive TCP endpoint (P-CSCF opens TCP towards UE port-s for INVITE/MESSAGE).
-    uint8_t tcpState = 0; // 0 closed, 1 SYN_RCVD, 2 ESTABLISHED
+    // Minimal TCP endpoint (passive on UE port-s, or active client on UE port-c for TIM).
+    uint8_t tcpState = 0; // 0 closed, 1 SYN_RCVD, 2 ESTABLISHED, 3 SYN_SENT
+    uint8_t tcpClient = 0; // 0 passive (port-s / pcscfSpiC), 1 active (port-c / pcscfSpiS)
     uint16_t tcpPeerPort = 0;
     uint32_t tcpSeq = 0;
     uint32_t tcpAck = 0;

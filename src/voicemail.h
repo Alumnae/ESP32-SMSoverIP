@@ -17,7 +17,7 @@ struct VmRecord {
 
 struct VmConfig {
     bool enabled = false;
-    uint16_t maxDurationSec = 30;
+    uint16_t maxDurationSec = 60;
     uint16_t autoHangupSec = 5; // 0 = disabled (manual hangup)
     char greetingText[200] = {0};
 };
@@ -86,6 +86,12 @@ public:
     static void buildWavHeader(uint32_t sampleCount, uint8_t out[44]);
     static void recordPath(uint32_t id, char *out, size_t outMax);
 
+    // Live browser audio & in-band ITU-T DTMF tones during active call.
+    using LiveRxCb = void (*)(uint8_t pt, const uint8_t *g711, size_t len);
+    void setLiveRxCallback(LiveRxCb cb) { _liveRxCb = cb; }
+    void pushLiveTx(const uint8_t *ulaw, size_t len);
+    bool queueDtmf(char digit);
+
 private:
     enum class State : uint8_t { IDLE = 0, GREETING, RECORDING };
 
@@ -120,8 +126,11 @@ private:
     File _recFile;
     File _uploadFile;
     size_t _uploadBytes = 0;
-    uint8_t _recBuf[512];
+    uint8_t _recBuf[4096];
     size_t _recBufLen = 0;
+    uint8_t *_psramRec = nullptr;
+    size_t _psramRecLen = 0;
+    size_t _psramRecCap = 0;
     uint8_t _amrSilence[36] = {0};
     size_t _amrSilenceLen = 0;
     uint32_t _txPkts = 0;
@@ -131,6 +140,18 @@ private:
     bool _loggedTx = false;
     bool _loggedSym = false;
     char _lastDiag[160] = {0};
+
+    LiveRxCb _liveRxCb = nullptr;
+    uint8_t _liveTxBuf[4096];
+    volatile size_t _liveTxHead = 0;
+    volatile size_t _liveTxTail = 0;
+    char _dtmfQueue[16] = {0};
+    size_t _dtmfQHead = 0;
+    size_t _dtmfQTail = 0;
+    uint16_t _dtmfSampleIdx = 0;
+    float _dtmfLowHz = 0.0f;
+    float _dtmfHighHz = 0.0f;
+    bool nextDtmfOrLiveSample(uint8_t &outUlaw);
 
     bool loadConfig();
     bool saveConfigFile() const;

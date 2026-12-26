@@ -442,6 +442,12 @@ bool VoicemailManager::parseRemoteSdp(const char *sipMsg, IPAddress &ipOut, uint
                     }
                 }
             }
+        } else if (strncmp(line, "a=ptime:", 8) == 0) {
+            if (codecsSummary && sp + 2 < summaryMax) {
+                int w = snprintf(codecsSummary + sp, summaryMax - sp, ",ptime=%d", atoi(line + 8));
+                if (w > 0) sp += static_cast<size_t>(w);
+                if (sp >= summaryMax) sp = summaryMax - 1;
+            }
         }
         if (!nl) break;
         p = nl + 1;
@@ -589,29 +595,50 @@ void VoicemailManager::onRtpPacket(const uint8_t *rtp, size_t len, const IPAddre
                  srcIp ? srcIp->toString().c_str() : "?", srcPort,
                  pl > 0 ? p[0] : 0, pl > 1 ? p[1] : 0, pl > 2 ? p[2] : 0, pl > 3 ? p[3] : 0);
     }
-    if (_state != State::RECORDING || !_recFile) return;
-
     uint8_t pt = rtp[1] & 0x7F;
     const uint8_t *audio = rtp + hdrLen;
     size_t audioLen = len - hdrLen;
     if (audioLen == 0) return;
 
+    // Stream live RX audio immediately (even during GREETING, not only RECORDING).
+    if (_liveRxCb && (pt == 0 || pt == 8)) {
+        _liveRxCb(pt, audio, audioLen);
+    }
+    if (_state != State::RECORDING || (!_recFile && !_psramRec)) return;
+
     if (_activeAmr && _amrDec && pt == _activePt) {
         uint8_t amrFrame[36];
         if (unpackAmrRtp(audio, audioLen, _activeOctetAligned, amrFrame, sizeof(amrFrame)) > 0) {
             int16_t pcm[160];
+            uint8_t ulawFrame[160];
             Decoder_Interface_Decode(_amrDec, amrFrame, pcm, 0);
             _decodedPkts++;
             for (int i = 0; i < 160; ++i) {
-                _recBuf[_recBufLen++] = pcmToUlaw(pcm[i]);
-                if (_recBufLen >= sizeof(_recBuf)) flushRecBuf();
+                uint8_t u = pcmToUlaw(pcm[i]);
+                ulawFrame[i] = u;
+                if (_psramRec && _psramRecLen < _psramRecCap) {
+                    _psramRec[_psramRecLen++] = u;
+                } else if (_recFile) {
+                    _recBuf[_recBufLen++] = u;
+                    if (_recBufLen >= sizeof(_recBuf)) flushRecBuf();
+                }
             }
+            if (_liveRxCb) _liveRxCb(0, ulawFrame, 160);
         }
         return;
     }
 
     if (pt != 0 && pt != 8) return; // Only record G.711 PCMU/PCMA
     _active.pt = pt;
+    if (_psramRec) {
+        size_t avail = (_psramRecCap > _psramRecLen) ? (_psramRecCap - _psramRecLen) : 0;
+        size_t cp = (audioLen < avail) ? audioLen : avail;
+        if (cp > 0) {
+            memcpy(_psramRec + _psramRecLen, audio, cp);
+            _psramRecLen += cp;
+        }
+        return;
+    }
     for (size_t i = 0; i < audioLen; ++i) {
         _recBuf[_recBufLen++] = audio[i];
         if (_recBufLen >= sizeof(_recBuf)) flushRecBuf();
@@ -664,17 +691,27 @@ bool VoicemailManager::poll(IPAddress &txIpOut, uint16_t &txPortOut,
             if (rtpLenOut > 12) _txPkts++;
             txIpOut = _remoteIp;
             txPortOut = _remotePort;
-            _nextTxMs = now + 20UL;
+            _nextTxMs += 20UL;
+            if (static_cast<int32_t>(now - _nextTxMs) > 60) _nextTxMs = now + 20UL;
 
             if (done) {
-                char path[48];
-                recordPath(_active.id, path, sizeof(path));
-                _recFile = LittleFS.open(path, "w");
+                _psramRecLen = 0;
+                _psramRecCap = static_cast<size_t>(_cfg.maxDurationSec) * 8000UL + 16000UL;
+                if (_psramRec) { free(_psramRec); _psramRec = nullptr; }
+                _psramRec = static_cast<uint8_t *>(ps_malloc(_psramRecCap));
+                if (!_psramRec) {
+                    _psramRecCap = 0;
+                    char path[48];
+                    recordPath(_active.id, path, sizeof(path));
+                    _recFile = LittleFS.open(path, "w");
+                }
                 _recBufLen = 0;
                 _recStartMs = now;
                 _lastRxRtpMs = now;
                 _state = State::RECORDING;
-                Serial.printf("[VM] Greeting done -> recording %s\n", path);
+                Serial.printf("[VM] Greeting done -> recording (%s, cap=%u)\n",
+                              _psramRec ? "PSRAM" : "LittleFS",
+                              static_cast<unsigned>(_psramRecCap));
             }
         }
         return false;
@@ -690,24 +727,48 @@ bool VoicemailManager::poll(IPAddress &txIpOut, uint16_t &txPortOut,
             putBe32(rtpOut + 4, _rtpTs);
             _rtpTs += 160;
             putBe32(rtpOut + 8, _rtpSsrc);
-            if (_activeAmr && _amrSilenceLen > 0 && 12 + _amrSilenceLen <= rtpMax) {
+            if (_activeAmr && _amrEnc && (_dtmfLowHz > 0.0f || _dtmfQHead != _dtmfQTail || _liveTxHead != _liveTxTail)) {
+                int16_t pcm[160];
+                for (size_t i = 0; i < 160; ++i) {
+                    uint8_t u = 0xFF;
+                    nextDtmfOrLiveSample(u);
+                    pcm[i] = ulawToPcm(u);
+                }
+                uint8_t amrFrame[36];
+                int fLen = Encoder_Interface_Encode(_amrEnc, MR122, pcm, amrFrame, 0);
+                size_t pLen = (fLen > 0) ? packAmrRtp(amrFrame, static_cast<size_t>(fLen),
+                                                      _activeOctetAligned, rtpOut + 12, rtpMax - 12) : 0;
+                rtpLenOut = 12 + pLen;
+            } else if (_activeAmr && _amrSilenceLen > 0 && 12 + _amrSilenceLen <= rtpMax) {
                 memcpy(rtpOut + 12, _amrSilence, _amrSilenceLen);
                 rtpLenOut = 12 + _amrSilenceLen;
             } else if (!_activeAmr) {
-                memset(rtpOut + 12, (_activePt == 0) ? 0xFF : 0xD5, 160);
+                if (_dtmfLowHz > 0.0f || _dtmfQHead != _dtmfQTail || _liveTxHead != _liveTxTail) {
+                    for (size_t i = 0; i < 160; ++i) {
+                        uint8_t u = 0xFF;
+                        if (nextDtmfOrLiveSample(u)) {
+                            rtpOut[12 + i] = (_activePt == 0) ? u : ulawToAlaw(u);
+                        } else {
+                            rtpOut[12 + i] = (_activePt == 0) ? 0xFF : 0xD5;
+                        }
+                    }
+                } else {
+                    memset(rtpOut + 12, (_activePt == 0) ? 0xFF : 0xD5, 160);
+                }
                 rtpLenOut = 172;
             }
             if (rtpLenOut > 12) _txPkts++;
             txIpOut = _remoteIp;
             txPortOut = _remotePort;
-            _nextTxMs = now + 20UL;
+            _nextTxMs += 20UL;
+            if (static_cast<int32_t>(now - _nextTxMs) > 60) _nextTxMs = now + 20UL;
         }
         uint32_t elapsed = now - _recStartMs;
         uint32_t maxMs = static_cast<uint32_t>(_cfg.maxDurationSec) * 1000UL;
         if (elapsed >= maxMs || (now - _lastRxRtpMs) > 4000UL) {
             return true; // Caller should hang up (BYE) and call finishSession()
         }
-        if ((LittleFS.totalBytes() - LittleFS.usedBytes()) < 32768UL) {
+        if (!_psramRec && (LittleFS.totalBytes() - LittleFS.usedBytes()) < 32768UL) {
             return true; // Protect LittleFS from filling completely
         }
     }
@@ -721,7 +782,40 @@ bool VoicemailManager::finishSession(VmRecord *completedOut) {
     if (_amrDec) { Decoder_Interface_exit(_amrDec); _amrDec = nullptr; }
     _activeAmr = false;
     bool saved = false;
-    if (_recFile) {
+    if (_psramRec) {
+        char path[48];
+        recordPath(_active.id, path, sizeof(path));
+        if (_psramRecLen >= 4000U && _count < kMaxRecords) {
+            File f = LittleFS.open(path, "w");
+            if (f) {
+                size_t written = 0;
+                while (written < _psramRecLen) {
+                    size_t chunk = (_psramRecLen - written > 4096) ? 4096 : (_psramRecLen - written);
+                    size_t w = f.write(_psramRec + written, chunk);
+                    if (w == 0) break;
+                    written += w;
+                }
+                f.close();
+                _active.bytes = static_cast<uint32_t>(written);
+                _active.durationSec = static_cast<uint16_t>((_active.bytes + 4000U) / 8000U);
+                if (_active.bytes >= 4000U) {
+                    _records[_count++] = _active;
+                    saveIndex();
+                    saved = true;
+                    if (completedOut) *completedOut = _active;
+                    Serial.printf("[VM] Saved (PSRAM->FS) id=%lu from=%s dur=%us (%luB)\n",
+                                  static_cast<unsigned long>(_active.id), _active.peer,
+                                  _active.durationSec, static_cast<unsigned long>(_active.bytes));
+                } else {
+                    LittleFS.remove(path);
+                }
+            }
+        }
+        free(_psramRec);
+        _psramRec = nullptr;
+        _psramRecLen = 0;
+        _psramRecCap = 0;
+    } else if (_recFile) {
         flushRecBuf();
         _recFile.close();
         _active.durationSec = static_cast<uint16_t>((_active.bytes + 4000U) / 8000U);
@@ -854,4 +948,73 @@ String VoicemailManager::toJson() const {
     }
     out += "]}";
     return out;
+}
+
+bool VoicemailManager::queueDtmf(char digit) {
+    if (_state == State::IDLE) return false;
+    bool valid = (digit >= '0' && digit <= '9') || digit == '*' || digit == '#' ||
+                 (digit >= 'A' && digit <= 'D') || (digit >= 'a' && digit <= 'd');
+    if (!valid) return false;
+    if (digit >= 'a' && digit <= 'd') digit = static_cast<char>(digit - 'a' + 'A');
+    size_t next = (_dtmfQHead + 1) % sizeof(_dtmfQueue);
+    if (next == _dtmfQTail) return false;
+    _dtmfQueue[_dtmfQHead] = digit;
+    _dtmfQHead = next;
+    return true;
+}
+
+void VoicemailManager::pushLiveTx(const uint8_t *ulaw, size_t len) {
+    if (_state == State::IDLE || !ulaw || len == 0) return;
+    for (size_t i = 0; i < len; ++i) {
+        size_t next = (_liveTxHead + 1) % sizeof(_liveTxBuf);
+        if (next == _liveTxTail) break; // drop overflow
+        _liveTxBuf[_liveTxHead] = ulaw[i];
+        _liveTxHead = next;
+    }
+}
+
+bool VoicemailManager::nextDtmfOrLiveSample(uint8_t &outUlaw) {
+    // 1. In-band ITU-T DTMF tone (180 ms tone + 60 ms silence = 1920 samples @ 8 kHz).
+    if (_dtmfLowHz == 0.0f && _dtmfQHead != _dtmfQTail) {
+        char d = _dtmfQueue[_dtmfQTail];
+        _dtmfQTail = (_dtmfQTail + 1) % sizeof(_dtmfQueue);
+        _dtmfSampleIdx = 0;
+        static constexpr float kLow[4]  = {697.0f, 770.0f, 852.0f, 941.0f};
+        static constexpr float kHigh[4] = {1209.0f, 1336.0f, 1477.0f, 1633.0f};
+        int r = -1, c = -1;
+        switch (d) {
+            case '1': r = 0; c = 0; break; case '2': r = 0; c = 1; break; case '3': r = 0; c = 2; break; case 'A': r = 0; c = 3; break;
+            case '4': r = 1; c = 0; break; case '5': r = 1; c = 1; break; case '6': r = 1; c = 2; break; case 'B': r = 1; c = 3; break;
+            case '7': r = 2; c = 0; break; case '8': r = 2; c = 1; break; case '9': r = 2; c = 2; break; case 'C': r = 2; c = 3; break;
+            case '*': r = 3; c = 0; break; case '0': r = 3; c = 1; break; case '#': r = 3; c = 2; break; case 'D': r = 3; c = 3; break;
+        }
+        if (r >= 0 && c >= 0) {
+            _dtmfLowHz = kLow[r];
+            _dtmfHighHz = kHigh[c];
+        }
+    }
+    if (_dtmfLowHz > 0.0f) {
+        if (_dtmfSampleIdx < 1440) { // 180 ms tone
+            float t = static_cast<float>(_dtmfSampleIdx) / 8000.0f;
+            float s = (sinf(2.0f * 3.14159265f * _dtmfLowHz * t) +
+                       sinf(2.0f * 3.14159265f * _dtmfHighHz * t)) * 6500.0f;
+            outUlaw = pcmToUlaw(static_cast<int16_t>(s));
+        } else {
+            outUlaw = 0xFF; // 60 ms inter-digit gap
+        }
+        _dtmfSampleIdx++;
+        if (_dtmfSampleIdx >= 1920) {
+            _dtmfLowHz = 0.0f;
+            _dtmfHighHz = 0.0f;
+            _dtmfSampleIdx = 0;
+        }
+        return true;
+    }
+    // 2. Live browser microphone u-law audio.
+    if (_liveTxHead != _liveTxTail) {
+        outUlaw = _liveTxBuf[_liveTxTail];
+        _liveTxTail = (_liveTxTail + 1) % sizeof(_liveTxBuf);
+        return true;
+    }
+    return false;
 }

@@ -20,21 +20,21 @@ enum class SwuState : uint8_t {
 };
 
 struct SwuKeys {
-    uint8_t skD[32] = {0};
-    uint8_t skAi[32] = {0};
-    uint8_t skAr[32] = {0};
+    uint8_t skD[64] = {0};
+    uint8_t skAi[64] = {0};
+    uint8_t skAr[64] = {0};
     uint8_t skEi[32] = {0};
     uint8_t skEr[32] = {0};
-    uint8_t skPi[32] = {0};
-    uint8_t skPr[32] = {0};
+    uint8_t skPi[64] = {0};
+    uint8_t skPr[64] = {0};
 
     // Selected IKE SA proposal parameters.
     uint16_t encrAlg = 12;     // AES-CBC
     uint16_t encrKeyLen = 32;  // 32 bytes (256-bit) or 16 bytes (128-bit)
-    uint16_t prfAlg = 5;       // 5=HMAC-SHA256, 2=HMAC-SHA1
-    uint16_t integAlg = 12;    // 12=HMAC-SHA256-128, 2=HMAC-SHA1-96
-    uint16_t integKeyLen = 32; // 32 for SHA256, 20 for SHA1
-    uint16_t integTrunc = 16;  // 16 for SHA256-128, 12 for SHA1-96
+    uint16_t prfAlg = 5;       // 7=HMAC-SHA2-512, 5=HMAC-SHA256, 2=HMAC-SHA1
+    uint16_t integAlg = 12;    // 14=HMAC-SHA2-512-256, 12=HMAC-SHA256-128, 2=HMAC-SHA1-96
+    uint16_t integKeyLen = 32; // 64 for SHA512, 32 for SHA256, 20 for SHA1
+    uint16_t integTrunc = 16;  // 32 for SHA512-256, 16 for SHA256-128, 12 for SHA1-96
     uint16_t dhGroup = 14;
 
     // EAP-AKA derived keys (RFC 4187).
@@ -48,9 +48,9 @@ struct SwuKeys {
     uint16_t espIntegKeyLen = 32;
     uint16_t espIntegTrunc = 16;
     uint8_t espEncrIn[32] = {0};
-    uint8_t espIntegIn[32] = {0};
+    uint8_t espIntegIn[64] = {0};
     uint8_t espEncrOut[32] = {0};
-    uint8_t espIntegOut[32] = {0};
+    uint8_t espIntegOut[64] = {0};
     uint32_t espSpiIn = 0;
     uint32_t espSpiOut = 0;
     uint32_t espSeqOut = 1;
@@ -84,6 +84,9 @@ public:
     uint32_t txCount() const { return _txCount; }
 
     // RFC 7296 / 3GPP crypto helpers.
+    static bool hmacSha512(const uint8_t *key, size_t keyLen,
+                           const uint8_t *data, size_t dataLen,
+                           uint8_t out[64]);
     static bool hmacSha256(const uint8_t *key, size_t keyLen,
                            const uint8_t *data, size_t dataLen,
                            uint8_t out[32]);
@@ -100,9 +103,11 @@ public:
                    const uint8_t *data, size_t dataLen,
                    uint8_t *outTrunc) const;
 
-    // DH Group 14 (MODP-2048, RFC 3526).
+    // DH Group 14 (MODP-2048) & Group 16 (MODP-4096, RFC 3526).
     bool generateDh14Keypair();
     bool computeDh14Shared(const uint8_t *peerPub, size_t peerPubLen, uint8_t sharedOut[256]);
+    bool generateDh16Keypair();
+    bool computeDh16Shared(const uint8_t *peerPub, size_t peerPubLen, uint8_t sharedOut[512]);
     bool deriveIkeKeys(const uint8_t *sharedSecret, size_t secretLen);
     bool deriveChildSaKeys();
 
@@ -171,9 +176,11 @@ private:
     uint8_t _nr[256] = {0}; // RFC 7296: nonce 16..256 bytes (some ePDGs send >64B)
     size_t _nrLen = 0;
     uint8_t _dhPriv[32] = {0};
-    uint8_t _dhPub[256] = {0};
+    uint8_t _dhPub[512] = {0};
+    size_t _dhKeyLen = 256;
+    bool _isTimCarrier = false;
     bool _dhReady = false;
-    uint8_t _lastInitMsg[600] = {0};
+    uint8_t _lastInitMsg[1024] = {0};
     size_t _lastInitLen = 0;
     uint8_t _idiBody[128] = {0};
     size_t _idiBodyLen = 0;

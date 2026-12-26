@@ -1,5 +1,6 @@
 #include "swu_ike.h"
 
+#include <LittleFS.h>
 #include <WiFi.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,7 +10,9 @@
 #include "mbedtls/aes.h"
 #include "mbedtls/bignum.h"
 #include "mbedtls/md.h"
+#include "mbedtls/pk.h"
 #include "mbedtls/sha1.h"
+#include "mbedtls/x509_crt.h"
 
 namespace {
 
@@ -71,6 +74,76 @@ static const char *kModp2048PrimeHex =
     "9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
     "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF695581718"
     "3995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF";
+
+// RFC 3526 Group 16 (4096-bit MODP prime, required by TIM Italy 222-01).
+static const char *kModp4096PrimeHex =
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74"
+    "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437"
+    "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF05"
+    "98DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB"
+    "9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+    "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF695581718"
+    "3995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33"
+    "A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7"
+    "ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864"
+    "D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E2"
+    "08E24FA074E5AB3143DB5BFCE0FD108E4B82D120A92108011A723C12A787E6D7"
+    "88719A10BDBA5B2699C327186AF4E23C1A946834B6150BDA2583E9CA2AD44CE8"
+    "DBBBC2DB04DE8EF92E8EFC141FBECAA6287C59474E6BC05D99B2964FA090C3A2"
+    "233BA186515BE7ED1F612970CEE2D7AFB81BDD762170481CD0069127D5B05AA9"
+    "93B4EA988D8FDDC186FFB7DC90A6C08F4DF435C934063199FFFFFFFFFFFFFFFF";
+
+static void buildCarrierCaPath(const char *mcc, const char *mnc, char *out, size_t outMax) {
+    char mncNorm[4] = {0};
+    if (mnc && strlen(mnc) == 1) snprintf(mncNorm, sizeof(mncNorm), "0%s", mnc);
+    else if (mnc) snprintf(mncNorm, sizeof(mncNorm), "%s", mnc);
+    snprintf(out, outMax, "/certs/%s-%s.der", (mcc && mcc[0]) ? mcc : "000", mncNorm[0] ? mncNorm : "00");
+}
+
+static bool loadCarrierCaFromFs(const char *mcc, const char *mnc, mbedtls_x509_crt *caOut) {
+    if (!caOut || !mcc || !mnc) return false;
+    char path[48];
+    buildCarrierCaPath(mcc, mnc, path, sizeof(path));
+    if (!LittleFS.exists(path)) {
+        // Also check unpadded/2-digit fallback if caller stored 3-digit MNC
+        if (strlen(mnc) == 3 && mnc[0] == '0') {
+            buildCarrierCaPath(mcc, mnc + 1, path, sizeof(path));
+        }
+        if (!LittleFS.exists(path)) return false;
+    }
+    File f = LittleFS.open(path, "r");
+    if (!f) return false;
+    size_t sz = f.size();
+    if (sz == 0 || sz > 4096) { f.close(); return false; }
+    static uint8_t s_caBuf[4096];
+    size_t rd = f.read(s_caBuf, sz);
+    f.close();
+    if (rd != sz) return false;
+    // mbedtls_x509_crt_parse handles both DER and null-terminated PEM.
+    if (s_caBuf[0] == 0x30) {
+        return mbedtls_x509_crt_parse_der(caOut, s_caBuf, rd) == 0;
+    }
+    if (rd >= sizeof(s_caBuf)) return false;
+    s_caBuf[rd] = '\0';
+    return mbedtls_x509_crt_parse(caOut, s_caBuf, rd + 1) == 0;
+}
+
+static bool computeCaSpkiSha1(const char *mcc, const char *mnc, uint8_t outSha1[20]) {
+    mbedtls_x509_crt ca;
+    mbedtls_x509_crt_init(&ca);
+    bool ok = false;
+    if (loadCarrierCaFromFs(mcc, mnc, &ca)) {
+        static uint8_t s_pkBuf[1024];
+        int pkLen = mbedtls_pk_write_pubkey_der(&ca.pk, s_pkBuf, sizeof(s_pkBuf));
+        if (pkLen > 0) {
+            mbedtls_sha1(s_pkBuf + sizeof(s_pkBuf) - pkLen, static_cast<size_t>(pkLen), outSha1);
+            ok = true;
+        }
+    }
+    mbedtls_x509_crt_free(&ca);
+    return ok;
+}
 
 void putBe16(uint8_t *p, uint16_t v) {
     p[0] = static_cast<uint8_t>(v >> 8);
@@ -214,6 +287,14 @@ void SwuIkeClient::setDiag(const char *msg) {
     Serial.printf("[SWu] %s\n", msg);
 }
 
+bool SwuIkeClient::hmacSha512(const uint8_t *key, size_t keyLen,
+                              const uint8_t *data, size_t dataLen,
+                              uint8_t out[64]) {
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA512);
+    if (!info) return false;
+    return mbedtls_md_hmac(info, key, keyLen, data, dataLen, out) == 0;
+}
+
 bool SwuIkeClient::hmacSha256(const uint8_t *key, size_t keyLen,
                               const uint8_t *data, size_t dataLen,
                               uint8_t out[32]) {
@@ -233,6 +314,10 @@ bool SwuIkeClient::hmacSha1(const uint8_t *key, size_t keyLen,
 bool SwuIkeClient::prf(const uint8_t *key, size_t keyLen,
                        const uint8_t *data, size_t dataLen,
                        uint8_t *out, size_t &outLen) const {
+    if (_keys.prfAlg == 7) {
+        outLen = 64;
+        return hmacSha512(key, keyLen, data, dataLen, out);
+    }
     if (_keys.prfAlg == 2) {
         outLen = 20;
         return hmacSha1(key, keyLen, data, dataLen, out);
@@ -244,10 +329,10 @@ bool SwuIkeClient::prf(const uint8_t *key, size_t keyLen,
 bool SwuIkeClient::prfPlus(const uint8_t *key, size_t keyLen,
                            const uint8_t *seed, size_t seedLen,
                            uint8_t *out, size_t outLen) const {
-    uint8_t prev[32] = {0};
+    uint8_t prev[64] = {0};
     size_t prevLen = 0;
     uint8_t buf[512];
-    if (32 + seedLen + 1 > sizeof(buf)) return false;
+    if (64 + seedLen + 1 > sizeof(buf)) return false;
 
     size_t produced = 0;
     uint8_t counter = 1;
@@ -272,6 +357,12 @@ bool SwuIkeClient::prfPlus(const uint8_t *key, size_t keyLen,
 bool SwuIkeClient::integHash(const uint8_t *key, size_t keyLen,
                              const uint8_t *data, size_t dataLen,
                              uint8_t *outTrunc) const {
+    if (_keys.integAlg == 14) {
+        uint8_t full[64];
+        if (!hmacSha512(key, keyLen, data, dataLen, full)) return false;
+        memcpy(outTrunc, full, 32);
+        return true;
+    }
     if (_keys.integAlg == 2) {
         uint8_t full[20];
         if (!hmacSha1(key, keyLen, data, dataLen, full)) return false;
@@ -293,12 +384,13 @@ bool SwuIkeClient::generateDh14Keypair() {
 
     esp_fill_random(_dhPriv, sizeof(_dhPriv));
     _dhPriv[0] |= 0x80;
+    _dhKeyLen = 256;
 
     bool ok = (mbedtls_mpi_read_string(&p, 16, kModp2048PrimeHex) == 0) &&
               (mbedtls_mpi_lset(&g, 2) == 0) &&
               (mbedtls_mpi_read_binary(&priv, _dhPriv, sizeof(_dhPriv)) == 0) &&
               (mbedtls_mpi_exp_mod(&pub, &g, &priv, &p, nullptr) == 0) &&
-              (mbedtls_mpi_write_binary(&pub, _dhPub, sizeof(_dhPub)) == 0);
+              (mbedtls_mpi_write_binary(&pub, _dhPub, 256) == 0);
 
     mbedtls_mpi_free(&p);
     mbedtls_mpi_free(&g);
@@ -321,6 +413,52 @@ bool SwuIkeClient::computeDh14Shared(const uint8_t *peerPub, size_t peerPubLen, 
               (mbedtls_mpi_read_binary(&peer, peerPub, peerPubLen) == 0) &&
               (mbedtls_mpi_exp_mod(&shared, &peer, &priv, &p, nullptr) == 0) &&
               (mbedtls_mpi_write_binary(&shared, sharedOut, 256) == 0);
+
+    mbedtls_mpi_free(&p);
+    mbedtls_mpi_free(&priv);
+    mbedtls_mpi_free(&peer);
+    mbedtls_mpi_free(&shared);
+    return ok;
+}
+
+bool SwuIkeClient::generateDh16Keypair() {
+    mbedtls_mpi p, g, priv, pub;
+    mbedtls_mpi_init(&p);
+    mbedtls_mpi_init(&g);
+    mbedtls_mpi_init(&priv);
+    mbedtls_mpi_init(&pub);
+
+    esp_fill_random(_dhPriv, sizeof(_dhPriv));
+    _dhPriv[0] |= 0x80;
+    _dhKeyLen = 512;
+
+    bool ok = (mbedtls_mpi_read_string(&p, 16, kModp4096PrimeHex) == 0) &&
+              (mbedtls_mpi_lset(&g, 2) == 0) &&
+              (mbedtls_mpi_read_binary(&priv, _dhPriv, sizeof(_dhPriv)) == 0) &&
+              (mbedtls_mpi_exp_mod(&pub, &g, &priv, &p, nullptr) == 0) &&
+              (mbedtls_mpi_write_binary(&pub, _dhPub, 512) == 0);
+
+    mbedtls_mpi_free(&p);
+    mbedtls_mpi_free(&g);
+    mbedtls_mpi_free(&priv);
+    mbedtls_mpi_free(&pub);
+    _dhReady = ok;
+    return ok;
+}
+
+bool SwuIkeClient::computeDh16Shared(const uint8_t *peerPub, size_t peerPubLen, uint8_t sharedOut[512]) {
+    if (!_dhReady || !peerPub || peerPubLen == 0) return false;
+    mbedtls_mpi p, priv, peer, shared;
+    mbedtls_mpi_init(&p);
+    mbedtls_mpi_init(&priv);
+    mbedtls_mpi_init(&peer);
+    mbedtls_mpi_init(&shared);
+
+    bool ok = (mbedtls_mpi_read_string(&p, 16, kModp4096PrimeHex) == 0) &&
+              (mbedtls_mpi_read_binary(&priv, _dhPriv, sizeof(_dhPriv)) == 0) &&
+              (mbedtls_mpi_read_binary(&peer, peerPub, peerPubLen) == 0) &&
+              (mbedtls_mpi_exp_mod(&shared, &peer, &priv, &p, nullptr) == 0) &&
+              (mbedtls_mpi_write_binary(&shared, sharedOut, 512) == 0);
 
     mbedtls_mpi_free(&p);
     mbedtls_mpi_free(&priv);
@@ -353,6 +491,7 @@ void SwuIkeClient::parseSelectedSa(const uint8_t *saBody, size_t len) {
             _keys.integAlg = tId;
             if (tId == 2) { _keys.integKeyLen = 20; _keys.integTrunc = 12; }
             else if (tId == 12) { _keys.integKeyLen = 32; _keys.integTrunc = 16; }
+            else if (tId == 14) { _keys.integKeyLen = 64; _keys.integTrunc = 32; }
         } else if (tType == 4) {
             _keys.dhGroup = tId;
         }
@@ -370,7 +509,7 @@ bool SwuIkeClient::deriveIkeKeys(const uint8_t *sharedSecret, size_t secretLen) 
     memcpy(niNr, _ni, sizeof(_ni));
     memcpy(niNr + sizeof(_ni), _nr, _nrLen);
 
-    uint8_t skeyseed[32];
+    uint8_t skeyseed[64];
     size_t skeyseedLen = 0;
     if (!prf(niNr, niNrLen, sharedSecret, secretLen, skeyseed, skeyseedLen)) {
         return false;
@@ -382,9 +521,9 @@ bool SwuIkeClient::deriveIkeKeys(const uint8_t *sharedSecret, size_t secretLen) 
     memcpy(seed + niNrLen + 8, _spiR, 8);
     size_t seedLen = niNrLen + 16;
 
-    const size_t prfLen = (_keys.prfAlg == 2) ? 20 : 32;
+    const size_t prfLen = (_keys.prfAlg == 7) ? 64 : ((_keys.prfAlg == 2) ? 20 : 32);
     const size_t total = prfLen + 2 * _keys.integKeyLen + 2 * _keys.encrKeyLen + 2 * prfLen;
-    uint8_t keyMat[256];
+    uint8_t keyMat[448];
     if (total > sizeof(keyMat) || !prfPlus(skeyseed, skeyseedLen, seed, seedLen, keyMat, total)) {
         return false;
     }
@@ -406,9 +545,9 @@ bool SwuIkeClient::deriveChildSaKeys() {
     memcpy(niNr, _ni, sizeof(_ni));
     memcpy(niNr + sizeof(_ni), _nr, _nrLen);
 
-    const size_t prfLen = (_keys.prfAlg == 2) ? 20 : 32;
+    const size_t prfLen = (_keys.prfAlg == 7) ? 64 : ((_keys.prfAlg == 2) ? 20 : 32);
     const size_t total = 2 * _keys.espEncrKeyLen + 2 * _keys.espIntegKeyLen;
-    uint8_t mat[160];
+    uint8_t mat[256];
     if (total > sizeof(mat) || !prfPlus(_keys.skD, prfLen, niNr, niNrLen, mat, total)) {
         return false;
     }
@@ -568,11 +707,11 @@ void SwuIkeClient::writeIkeHeader(uint8_t *buf, uint8_t nextPayload, uint8_t exc
 size_t SwuIkeClient::buildSaInitPacket(uint8_t *out, size_t outMax) {
     constexpr size_t kPropLen = 44;
     constexpr size_t kSaLen = 4 + 2 * kPropLen;
-    constexpr size_t kKeLen = 8 + 256;
+    const size_t kKeLen = 8 + _dhKeyLen;
     constexpr size_t kNonceLen = 4 + sizeof(_ni); // 20B (16B nonce, matches iPhone)
     constexpr size_t kNatNotifLen = 8 + 20;
     constexpr size_t kFragNotifLen = 8;
-    constexpr size_t kTotalLen = 28 + kSaLen + kKeLen + kNonceLen + 2 * kNatNotifLen + kFragNotifLen;
+    const size_t kTotalLen = 28 + kSaLen + kKeLen + kNonceLen + 2 * kNatNotifLen + kFragNotifLen;
     if (!out || outMax < kTotalLen || !_dhReady) return 0;
 
     memset(out, 0, kTotalLen);
@@ -582,29 +721,49 @@ size_t SwuIkeClient::buildSaInitPacket(uint8_t *out, size_t outMax) {
     putBe16(out + pos + 2, kSaLen);
     size_t p = pos + 4;
 
-    // Proposal #1: AES-CBC-256 / PRF-HMAC-SHA256 / INTEG-HMAC-SHA256-128 / DH-14
-    out[p + 0] = 2; putBe16(out + p + 2, kPropLen);
-    out[p + 4] = 1; out[p + 5] = 1; out[p + 6] = 0; out[p + 7] = 4; p += 8;
-    out[p + 0] = 3; putBe16(out + p + 2, 12); out[p + 4] = 1; putBe16(out + p + 6, 12);
-    putBe16(out + p + 8, 0x800E); putBe16(out + p + 10, 256); p += 12;
-    out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 2; putBe16(out + p + 6, 5); p += 8;
-    out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 3; putBe16(out + p + 6, 12); p += 8;
-    out[p + 0] = 0; putBe16(out + p + 2, 8); out[p + 4] = 4; putBe16(out + p + 6, 14); p += 8;
+    if (_isTimCarrier) {
+        // TIM Italy (carrier.plist): Proposal #1: AES-CBC-256 / PRF-HMAC-SHA2-512 / INTEG-HMAC-SHA2-512-256 / DH-16
+        out[p + 0] = 2; putBe16(out + p + 2, kPropLen);
+        out[p + 4] = 1; out[p + 5] = 1; out[p + 6] = 0; out[p + 7] = 4; p += 8;
+        out[p + 0] = 3; putBe16(out + p + 2, 12); out[p + 4] = 1; putBe16(out + p + 6, 12);
+        putBe16(out + p + 8, 0x800E); putBe16(out + p + 10, 256); p += 12;
+        out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 2; putBe16(out + p + 6, 7); p += 8;
+        out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 3; putBe16(out + p + 6, 14); p += 8;
+        out[p + 0] = 0; putBe16(out + p + 2, 8); out[p + 4] = 4; putBe16(out + p + 6, 16); p += 8;
 
-    // Proposal #2: AES-CBC-128 / PRF-HMAC-SHA1 / INTEG-HMAC-SHA1-96 / DH-14
-    out[p + 0] = 0; putBe16(out + p + 2, kPropLen);
-    out[p + 4] = 2; out[p + 5] = 1; out[p + 6] = 0; out[p + 7] = 4; p += 8;
-    out[p + 0] = 3; putBe16(out + p + 2, 12); out[p + 4] = 1; putBe16(out + p + 6, 12);
-    putBe16(out + p + 8, 0x800E); putBe16(out + p + 10, 128); p += 12;
-    out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 2; putBe16(out + p + 6, 2); p += 8;
-    out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 3; putBe16(out + p + 6, 2); p += 8;
-    out[p + 0] = 0; putBe16(out + p + 2, 8); out[p + 4] = 4; putBe16(out + p + 6, 14);
+        // Proposal #2: AES-CBC-256 / PRF-HMAC-SHA256 / INTEG-HMAC-SHA256-128 / DH-16
+        out[p + 0] = 0; putBe16(out + p + 2, kPropLen);
+        out[p + 4] = 2; out[p + 5] = 1; out[p + 6] = 0; out[p + 7] = 4; p += 8;
+        out[p + 0] = 3; putBe16(out + p + 2, 12); out[p + 4] = 1; putBe16(out + p + 6, 12);
+        putBe16(out + p + 8, 0x800E); putBe16(out + p + 10, 256); p += 12;
+        out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 2; putBe16(out + p + 6, 5); p += 8;
+        out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 3; putBe16(out + p + 6, 12); p += 8;
+        out[p + 0] = 0; putBe16(out + p + 2, 8); out[p + 4] = 4; putBe16(out + p + 6, 16);
+    } else {
+        // Proposal #1: AES-CBC-256 / PRF-HMAC-SHA256 / INTEG-HMAC-SHA256-128 / DH-14
+        out[p + 0] = 2; putBe16(out + p + 2, kPropLen);
+        out[p + 4] = 1; out[p + 5] = 1; out[p + 6] = 0; out[p + 7] = 4; p += 8;
+        out[p + 0] = 3; putBe16(out + p + 2, 12); out[p + 4] = 1; putBe16(out + p + 6, 12);
+        putBe16(out + p + 8, 0x800E); putBe16(out + p + 10, 256); p += 12;
+        out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 2; putBe16(out + p + 6, 5); p += 8;
+        out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 3; putBe16(out + p + 6, 12); p += 8;
+        out[p + 0] = 0; putBe16(out + p + 2, 8); out[p + 4] = 4; putBe16(out + p + 6, 14); p += 8;
+
+        // Proposal #2: AES-CBC-128 / PRF-HMAC-SHA1 / INTEG-HMAC-SHA1-96 / DH-14
+        out[p + 0] = 0; putBe16(out + p + 2, kPropLen);
+        out[p + 4] = 2; out[p + 5] = 1; out[p + 6] = 0; out[p + 7] = 4; p += 8;
+        out[p + 0] = 3; putBe16(out + p + 2, 12); out[p + 4] = 1; putBe16(out + p + 6, 12);
+        putBe16(out + p + 8, 0x800E); putBe16(out + p + 10, 128); p += 12;
+        out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 2; putBe16(out + p + 6, 2); p += 8;
+        out[p + 0] = 3; putBe16(out + p + 2, 8); out[p + 4] = 3; putBe16(out + p + 6, 2); p += 8;
+        out[p + 0] = 0; putBe16(out + p + 2, 8); out[p + 4] = 4; putBe16(out + p + 6, 14);
+    }
     pos += kSaLen;
 
     out[pos + 0] = kPayloadNonce;
-    putBe16(out + pos + 2, kKeLen);
-    putBe16(out + pos + 4, 14);
-    memcpy(out + pos + 8, _dhPub, 256);
+    putBe16(out + pos + 2, static_cast<uint16_t>(kKeLen));
+    putBe16(out + pos + 4, _isTimCarrier ? 16 : 14);
+    memcpy(out + pos + 8, _dhPub, _dhKeyLen);
     pos += kKeLen;
 
     out[pos + 0] = kPayloadNotify;
@@ -703,7 +862,7 @@ bool SwuIkeClient::decryptSkPayload(const uint8_t *ikePkt, size_t ikeLen,
     if (28 + skLen > ikeLen || skLen < 4 + 16 + 16 + _keys.integTrunc) return false;
 
     // Verify responder ICV using SK_ar.
-    uint8_t expectedIcv[16];
+    uint8_t expectedIcv[32];
     size_t authArea = 28 + skLen - _keys.integTrunc;
     if (!integHash(_keys.skAr, _keys.integKeyLen, ikePkt, authArea, expectedIcv)) return false;
     if (memcmp(expectedIcv, ikePkt + authArea, _keys.integTrunc) != 0) {
@@ -784,10 +943,19 @@ bool SwuIkeClient::sendIkeAuthInit() {
     memcpy(plain + pos, apn, apnLen); pos += apnLen;
 
     // 4. Optional CERTREQ (encoding 4 = X.509 certificate signature)
+    // Uses user-uploaded CA from LittleFS (/certs/<mcc>-<mnc>.der) if present.
     if (_profile.useCertReq) {
         plain[pos++] = kPayloadCp; plain[pos++] = 0;
-        putBe16(plain + pos, 5); pos += 2;
-        plain[pos++] = 4;
+        uint8_t spkiSha1[20];
+        if (computeCaSpkiSha1(_id.mcc, _id.mnc, spkiSha1)) {
+            putBe16(plain + pos, static_cast<uint16_t>(5 + sizeof(spkiSha1))); pos += 2;
+            plain[pos++] = 4;
+            memcpy(plain + pos, spkiSha1, sizeof(spkiSha1));
+            pos += sizeof(spkiSha1);
+        } else {
+            putBe16(plain + pos, 5); pos += 2;
+            plain[pos++] = 4;
+        }
     }
 
     // 5. CP (CFG_REQUEST = 1)
@@ -804,7 +972,7 @@ bool SwuIkeClient::sendIkeAuthInit() {
     plain[pos++] = kPayloadTSi; plain[pos++] = 0;
     putBe16(plain + pos, static_cast<uint16_t>(4 + 2 * kEspPropLen)); pos += 2;
 
-    // Proposal #1: AES-CBC-256 / HMAC-SHA256-128 / ESN=0
+    // Proposal #1: AES-CBC-256 / HMAC-SHA2-512-256 (for TIM) or HMAC-SHA256-128 / ESN=0
     plain[pos++] = 2; plain[pos++] = 0; putBe16(plain + pos, kEspPropLen); pos += 2;
     plain[pos++] = 1; plain[pos++] = 3; plain[pos++] = 4; plain[pos++] = 3;
     putBe32(plain + pos, _keys.espSpiIn); pos += 4;
@@ -812,19 +980,19 @@ bool SwuIkeClient::sendIkeAuthInit() {
     plain[pos++] = 1; plain[pos++] = 0; putBe16(plain + pos, 12); pos += 2;
     putBe16(plain + pos, 0x800E); putBe16(plain + pos + 2, 256); pos += 4;
     plain[pos++] = 3; plain[pos++] = 0; putBe16(plain + pos, 8); pos += 2;
-    plain[pos++] = 3; plain[pos++] = 0; putBe16(plain + pos, 12); pos += 2;
+    plain[pos++] = 3; plain[pos++] = 0; putBe16(plain + pos, _isTimCarrier ? 14 : 12); pos += 2;
     plain[pos++] = 0; plain[pos++] = 0; putBe16(plain + pos, 8); pos += 2;
     plain[pos++] = 5; plain[pos++] = 0; putBe16(plain + pos, 0); pos += 2;
 
-    // Proposal #2: AES-CBC-128 / HMAC-SHA1-96 / ESN=0
+    // Proposal #2: AES-CBC-256/SHA256 (for TIM) or AES-CBC-128/SHA1 / ESN=0
     plain[pos++] = 0; plain[pos++] = 0; putBe16(plain + pos, kEspPropLen); pos += 2;
     plain[pos++] = 2; plain[pos++] = 3; plain[pos++] = 4; plain[pos++] = 3;
     putBe32(plain + pos, _keys.espSpiIn); pos += 4;
     plain[pos++] = 3; plain[pos++] = 0; putBe16(plain + pos, 12); pos += 2;
     plain[pos++] = 1; plain[pos++] = 0; putBe16(plain + pos, 12); pos += 2;
-    putBe16(plain + pos, 0x800E); putBe16(plain + pos + 2, 128); pos += 4;
+    putBe16(plain + pos, 0x800E); putBe16(plain + pos + 2, _isTimCarrier ? 256 : 128); pos += 4;
     plain[pos++] = 3; plain[pos++] = 0; putBe16(plain + pos, 8); pos += 2;
-    plain[pos++] = 3; plain[pos++] = 0; putBe16(plain + pos, 2); pos += 2;
+    plain[pos++] = 3; plain[pos++] = 0; putBe16(plain + pos, _isTimCarrier ? 12 : 2); pos += 2;
     plain[pos++] = 0; plain[pos++] = 0; putBe16(plain + pos, 8); pos += 2;
     plain[pos++] = 5; plain[pos++] = 0; putBe16(plain + pos, 0); pos += 2;
 
@@ -861,6 +1029,8 @@ void SwuIkeClient::handleIkeAuthReply(const uint8_t *plain, size_t plainLen, uin
     size_t pos = 0;
     uint8_t pType = firstPayload;
     bool gotEapSuccess = false;
+    static bool s_devIdReq = false;
+    static uint8_t s_devIdType = 0x01;
 
     while (pType != kPayloadNone && pos + 4 <= plainLen) {
         uint8_t nextP = plain[pos];
@@ -869,8 +1039,40 @@ void SwuIkeClient::handleIkeAuthReply(const uint8_t *plain, size_t plainLen, uin
         const uint8_t *body = plain + pos + 4;
         size_t bLen = pLen - 4;
 
-        if (pType == kPayloadNotify && bLen >= 4) {
+        if (pType == kPayloadCert && bLen > 1 && body[0] == 4) {
+            mbedtls_x509_crt ca;
+            mbedtls_x509_crt_init(&ca);
+            if (loadCarrierCaFromFs(_id.mcc, _id.mnc, &ca)) {
+                mbedtls_x509_crt srv;
+                mbedtls_x509_crt_init(&srv);
+                int pr = mbedtls_x509_crt_parse_der(&srv, body + 1, bLen - 1);
+                if (pr == 0) {
+                    uint32_t flags = 0;
+                    int vr = mbedtls_x509_crt_verify(&srv, &ca, nullptr, nullptr, &flags, nullptr, nullptr);
+                    char cd[96];
+                    if (vr == 0 && flags == 0) {
+                        snprintf(cd, sizeof(cd), "CERT verify OK (%s-%s CA, %uB)",
+                                 _id.mcc, _id.mnc, static_cast<unsigned>(bLen - 1));
+                    } else {
+                        snprintf(cd, sizeof(cd), "CERT verify flags=0x%08lX (vr=%d, %uB)",
+                                 static_cast<unsigned long>(flags), vr, static_cast<unsigned>(bLen - 1));
+                    }
+                    setDiag(cd);
+                } else {
+                    char cd[64];
+                    snprintf(cd, sizeof(cd), "CERT parse pr=%d len=%u", pr, static_cast<unsigned>(bLen - 1));
+                    setDiag(cd);
+                }
+                mbedtls_x509_crt_free(&srv);
+            }
+            mbedtls_x509_crt_free(&ca);
+        } else if (pType == kPayloadNotify && bLen >= 4) {
             uint16_t nType = getBe16(body + 2);
+            if (nType == 41101) {
+                s_devIdReq = true;
+                s_devIdType = (bLen > 4) ? body[bLen - 1] : 0x01;
+                if (s_devIdType != 0x01 && s_devIdType != 0x02) s_devIdType = 0x01;
+            }
             char d[96];
             snprintf(d, sizeof(d), "IKE_AUTH NOTIFY=%u", nType);
             setDiag(d);
@@ -920,11 +1122,44 @@ void SwuIkeClient::handleIkeAuthReply(const uint8_t *plain, size_t plainLen, uin
                     setDiag("SIM AUTH OK -> sent EAP-AKA Challenge Response");
                 }
                 if (eLen > 0) {
-                    uint8_t out[160];
-                    out[0] = kPayloadNone; out[1] = 0; putBe16(out + 2, static_cast<uint16_t>(4 + eLen));
-                    memcpy(out + 4, eapResp, eLen);
+                    extern const char *appSipImei();
+                    const char *imei = appSipImei();
+                    const bool sendDevId = s_devIdReq && imei && strlen(imei) == 15 && strspn(imei, "0123456789") == 15;
+                    s_devIdReq = false;
+                    uint8_t out[192];
+                    size_t outPos = 0;
+                    out[outPos++] = sendDevId ? kPayloadNotify : kPayloadNone;
+                    out[outPos++] = 0;
+                    putBe16(out + outPos, static_cast<uint16_t>(4 + eLen)); outPos += 2;
+                    memcpy(out + outPos, eapResp, eLen); outPos += eLen;
+                    if (sendDevId) {
+                        // 3GPP TS 24.302 §8.2.4 DEVICE_IDENTITY (41101):
+                        // [next=0, crit=0, len=19, proto=0, spiSz=0, type=41101, dataLen=9, idType, bcd[8]]
+                        char digits[17];
+                        if (s_devIdType == 0x02) {
+                            memcpy(digits, imei, 14);
+                            digits[14] = '0'; digits[15] = '1'; digits[16] = '\0';
+                        } else {
+                            memcpy(digits, imei, 15);
+                            digits[15] = 'F'; digits[16] = '\0';
+                        }
+                        out[outPos++] = kPayloadNone;
+                        out[outPos++] = 0;
+                        putBe16(out + outPos, 19); outPos += 2;
+                        out[outPos++] = 0; // proto
+                        out[outPos++] = 0; // spi size
+                        putBe16(out + outPos, 41101); outPos += 2;
+                        putBe16(out + outPos, 9); outPos += 2; // data length (1B type + 8B BCD)
+                        out[outPos++] = s_devIdType;
+                        for (int i = 0; i < 16; i += 2) {
+                            uint8_t lo = (digits[i] >= '0' && digits[i] <= '9') ? (digits[i] - '0') : 0x0F;
+                            uint8_t hi = (digits[i + 1] >= '0' && digits[i + 1] <= '9') ? (digits[i + 1] - '0') : 0x0F;
+                            out[outPos++] = static_cast<uint8_t>(lo | (hi << 4));
+                        }
+                        setDiag(s_devIdType == 0x02 ? "Sent DEVICE_IDENTITY (IMEISV)" : "Sent DEVICE_IDENTITY (IMEI)");
+                    }
                     _msgId++;
-                    encryptAndSendIke(kExchIkeAuth, kFlagsInitiator, _msgId, kPayloadEap, out, 4 + eLen);
+                    encryptAndSendIke(kExchIkeAuth, kFlagsInitiator, _msgId, kPayloadEap, out, outPos);
                     _state = SwuState::IKE_AUTH_SEND_RES;
                 }
                 return;
@@ -1067,6 +1302,7 @@ void SwuIkeClient::parseSelectedChildSa(const uint8_t *saBody, size_t len) {
             _keys.espIntegAlg = tId;
             if (tId == 2) { _keys.espIntegKeyLen = 20; _keys.espIntegTrunc = 12; }
             else if (tId == 12) { _keys.espIntegKeyLen = 32; _keys.espIntegTrunc = 16; }
+            else if (tId == 14) { _keys.espIntegKeyLen = 64; _keys.espIntegTrunc = 32; }
         }
         pos += tLen;
     }
@@ -1103,7 +1339,11 @@ bool SwuIkeClient::sendEspInnerPacket(const uint8_t *ipPacket, size_t len) {
     mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, encLen, ivCopy, pt, pkt + 24);
     mbedtls_aes_free(&aes);
 
-    if (_keys.espIntegAlg == 2) {
+    if (_keys.espIntegAlg == 14) {
+        uint8_t full[64];
+        hmacSha512(_keys.espIntegOut, _keys.espIntegKeyLen, pkt, total - _keys.espIntegTrunc, full);
+        memcpy(pkt + total - _keys.espIntegTrunc, full, _keys.espIntegTrunc);
+    } else if (_keys.espIntegAlg == 2) {
         uint8_t full[20];
         hmacSha1(_keys.espIntegOut, _keys.espIntegKeyLen, pkt, total - _keys.espIntegTrunc, full);
         memcpy(pkt + total - _keys.espIntegTrunc, full, _keys.espIntegTrunc);
@@ -1169,22 +1409,44 @@ bool SwuIkeClient::sendEspInnerUdp(const IPAddress &dstIp, uint16_t dstPort, uin
 
 void SwuIkeClient::handleIncomingEspPacket(const uint8_t *buf, size_t len) {
     const size_t icvLen = _keys.espIntegTrunc;
-    if (len < 8 + 16 + 16 + icvLen) return;
+    if (len < 8 + 16 + 16 + icvLen) {
+        char d[64];
+        snprintf(d, sizeof(d), "ESP drop short len=%u icv=%u", static_cast<unsigned>(len), static_cast<unsigned>(icvLen));
+        setDiag(d);
+        return;
+    }
     uint32_t spi = getBe32(buf);
-    if (spi != _keys.espSpiIn) return;
+    if (spi != _keys.espSpiIn) {
+        char d[64];
+        snprintf(d, sizeof(d), "ESP drop spi=%08lX len=%u", static_cast<unsigned long>(spi), static_cast<unsigned>(len));
+        setDiag(d);
+        return;
+    }
 
     const size_t authLen = len - icvLen;
-    uint8_t calc[32];
-    if (_keys.espIntegAlg == 2) {
+    uint8_t calc[64];
+    if (_keys.espIntegAlg == 14) {
+        if (!hmacSha512(_keys.espIntegIn, _keys.espIntegKeyLen, buf, authLen, calc)) return;
+    } else if (_keys.espIntegAlg == 2) {
         if (!hmacSha1(_keys.espIntegIn, _keys.espIntegKeyLen, buf, authLen, calc)) return;
     } else {
         if (!hmacSha256(_keys.espIntegIn, _keys.espIntegKeyLen, buf, authLen, calc)) return;
     }
-    if (memcmp(calc, buf + authLen, icvLen) != 0) return;
+    if (memcmp(calc, buf + authLen, icvLen) != 0) {
+        char d[64];
+        snprintf(d, sizeof(d), "ESP drop ICV len=%u alg=%u", static_cast<unsigned>(len), _keys.espIntegAlg);
+        setDiag(d);
+        return;
+    }
     _lastRxMs = millis();
 
     const size_t encLen = authLen - 24;
-    if (encLen == 0 || (encLen % 16) != 0 || encLen > 1480) return;
+    if (encLen == 0 || (encLen % 16) != 0 || encLen > 1480) {
+        char d[64];
+        snprintf(d, sizeof(d), "ESP drop encLen=%u", static_cast<unsigned>(encLen));
+        setDiag(d);
+        return;
+    }
 
     uint8_t iv[16];
     memcpy(iv, buf + 8, 16);
@@ -1197,7 +1459,12 @@ void SwuIkeClient::handleIncomingEspPacket(const uint8_t *buf, size_t len) {
 
     uint8_t padLen = pt[encLen - 2];
     uint8_t nextHdr = pt[encLen - 1];
-    if (nextHdr != 4 || static_cast<size_t>(padLen) + 2 > encLen) return;
+    if (nextHdr != 4 || static_cast<size_t>(padLen) + 2 > encLen) {
+        char d[64];
+        snprintf(d, sizeof(d), "ESP drop nh=%u pad=%u enc=%u", nextHdr, padLen, static_cast<unsigned>(encLen));
+        setDiag(d);
+        return;
+    }
     size_t ipLen = encLen - padLen - 2;
     if (_innerCb && ipLen >= 20) {
         _innerCb(pt, ipLen);
@@ -1252,7 +1519,15 @@ bool SwuIkeClient::start(const SimIdentity &id, const char *epdgOverride, uint16
         return false;
     }
 
-    if (!generateDh14Keypair()) {
+    _isTimCarrier = (strcmp(_id.mcc, "222") == 0 &&
+                     (strcmp(_id.mnc, "01") == 0 || strcmp(_id.mnc, "001") == 0));
+    if (_isTimCarrier) {
+        setDiag("TIM Italy (222-01): using DH-16 / AES-256 / SHA2-512 + CarrierCA CERTREQ");
+        if (!generateDh16Keypair()) {
+            setError("DH-16 keypair generation failed");
+            return false;
+        }
+    } else if (!generateDh14Keypair()) {
         setError("DH-14 keypair generation failed");
         return false;
     }
@@ -1295,7 +1570,7 @@ bool SwuIkeClient::start(const SimIdentity &id, const char *epdgOverride, uint16
     _state = SwuState::SA_INIT_SENT;
     _lastActivityMs = millis();
     char d[64];
-    snprintf(d, sizeof(d), "SA_INIT sent (DH-14) to :%u", _remotePort);
+    snprintf(d, sizeof(d), "SA_INIT sent (DH-%u) to :%u", _isTimCarrier ? 16U : 14U, _remotePort);
     setDiag(d);
     return true;
 }
@@ -1352,7 +1627,7 @@ void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
 
         size_t pos = 28;
         uint8_t pType = nextPayload;
-        uint8_t peerKe[256] = {0};
+        uint8_t peerKe[512] = {0};
         size_t peerKeLen = 0;
         while (pType != kPayloadNone && pos + 4 <= len) {
             uint8_t nextP = buf[pos];
@@ -1375,7 +1650,15 @@ void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
             pType = nextP;
         }
 
-        if (peerKeLen == 256 && _nrLen > 0) {
+        if (_isTimCarrier && peerKeLen == 512 && _nrLen > 0) {
+            uint8_t shared[512];
+            if (computeDh16Shared(peerKe, peerKeLen, shared) && deriveIkeKeys(shared, sizeof(shared))) {
+                _state = SwuState::SA_INIT_OK;
+                _remotePort = IKE_PORT_NATT;
+                sendIkeAuthInit();
+                return;
+            }
+        } else if (!_isTimCarrier && peerKeLen == 256 && _nrLen > 0) {
             uint8_t shared[256];
             if (computeDh14Shared(peerKe, peerKeLen, shared) && deriveIkeKeys(shared, sizeof(shared))) {
                 _state = SwuState::SA_INIT_OK;
@@ -1385,7 +1668,100 @@ void SwuIkeClient::handleIncomingPacket(const uint8_t *buf, size_t len) {
                 return;
             }
         }
-        setError("IKE_SA_INIT missing DH-14 KE or Nonce");
+        setError(_isTimCarrier ? "IKE_SA_INIT missing DH-16 KE or Nonce" : "IKE_SA_INIT missing DH-14 KE or Nonce");
+        return;
+    }
+
+    // RFC 7383 IKEv2 Fragmentation (SKF, payload type 53) reassembly for IKE_AUTH.
+    // TIM Italy (and other ePDGs with large CERT chains) split IKE_AUTH across multiple SKF datagrams.
+    if (exchangeType == kExchIkeAuth && nextPayload == 53 && len >= 28 + 8 + 16 + 16 + _keys.integTrunc) {
+        static uint8_t s_skfBuf[4096];
+        static uint32_t s_skfMsgId = 0xFFFFFFFFUL;
+        static uint16_t s_skfTotal = 0;
+        static uint16_t s_skfGotMask = 0;
+        static uint8_t s_skfInnerNext = 0;
+        static uint16_t s_skfLens[8] = {0};
+        static uint16_t s_skfOffs[8] = {0};
+        static constexpr size_t kSkfSlotMax = 1152; // up to 3-4 fragments inside 4096B
+
+        uint32_t msgId = getBe32(buf + 20);
+        uint16_t skfLen = getBe16(buf + 30);
+        uint16_t fragNum = getBe16(buf + 32);
+        uint16_t totalFrags = getBe16(buf + 34);
+        if (fragNum == 0 || totalFrags == 0 || totalFrags > 8 || fragNum > totalFrags ||
+            28 + skfLen > len || skfLen < 8 + 16 + 16 + _keys.integTrunc) {
+            setDiag("SKF bad header");
+            return;
+        }
+        size_t authArea = 28 + skfLen - _keys.integTrunc;
+        uint8_t expectedIcv[32];
+        if (!integHash(_keys.skAr, _keys.integKeyLen, buf, authArea, expectedIcv) ||
+            memcmp(expectedIcv, buf + authArea, _keys.integTrunc) != 0) {
+            setDiag("SKF ICV fail");
+            return;
+        }
+        uint8_t iv[16];
+        memcpy(iv, buf + 36, 16);
+        size_t encLen = skfLen - 8 - 16 - _keys.integTrunc;
+        static uint8_t fragPlain[1200];
+        if ((encLen % 16) != 0 || encLen > sizeof(fragPlain)) {
+            setDiag("SKF encLen fail");
+            return;
+        }
+        mbedtls_aes_context aes;
+        mbedtls_aes_init(&aes);
+        int rc = mbedtls_aes_setkey_dec(&aes, _keys.skEr, _keys.encrKeyLen * 8);
+        if (rc == 0) {
+            rc = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, encLen, iv, buf + 52, fragPlain);
+        }
+        mbedtls_aes_free(&aes);
+        if (rc != 0) return;
+        uint8_t padLen = fragPlain[encLen - 1];
+        if (static_cast<size_t>(padLen) + 1 > encLen) return;
+        size_t ptLen = encLen - padLen - 1;
+
+        if (msgId != s_skfMsgId || totalFrags != s_skfTotal) {
+            s_skfMsgId = msgId;
+            s_skfTotal = totalFrags;
+            s_skfGotMask = 0;
+            s_skfInnerNext = 0;
+            memset(s_skfLens, 0, sizeof(s_skfLens));
+            memset(s_skfOffs, 0, sizeof(s_skfOffs));
+        }
+        uint16_t slot = fragNum - 1;
+        size_t slotOff = static_cast<size_t>(slot) * (sizeof(s_skfBuf) / (totalFrags > 0 ? totalFrags : 1));
+        if (slotOff + ptLen > sizeof(s_skfBuf) || ptLen > kSkfSlotMax) {
+            setDiag("SKF buf overflow");
+            return;
+        }
+        if (fragNum == 1) s_skfInnerNext = buf[28];
+        memcpy(s_skfBuf + slotOff, fragPlain, ptLen);
+        s_skfOffs[slot] = static_cast<uint16_t>(slotOff);
+        s_skfLens[slot] = static_cast<uint16_t>(ptLen);
+        s_skfGotMask |= static_cast<uint16_t>(1U << slot);
+
+        char sd[64];
+        snprintf(sd, sizeof(sd), "SKF %u/%u ok (%uB)", fragNum, totalFrags, static_cast<unsigned>(ptLen));
+        setDiag(sd);
+
+        uint16_t fullMask = static_cast<uint16_t>((1U << totalFrags) - 1U);
+        if (s_skfGotMask == fullMask) {
+            // Compact slots in order into the front of s_skfBuf before parsing.
+            size_t totalLen = 0;
+            for (uint16_t i = 0; i < totalFrags; ++i) {
+                if (s_skfOffs[i] != totalLen) {
+                    memmove(s_skfBuf + totalLen, s_skfBuf + s_skfOffs[i], s_skfLens[i]);
+                }
+                totalLen += s_skfLens[i];
+            }
+            uint8_t inNext = s_skfInnerNext;
+            s_skfMsgId = 0xFFFFFFFFUL;
+            s_skfGotMask = 0;
+            char rd[64];
+            snprintf(rd, sizeof(rd), "SKF reassembled %uB next=%u", static_cast<unsigned>(totalLen), inNext);
+            setDiag(rd);
+            handleIkeAuthReply(s_skfBuf, totalLen, inNext);
+        }
         return;
     }
 
@@ -1463,8 +1839,9 @@ void SwuIkeClient::poll() {
             handleIncomingPacket(buf, static_cast<size_t>(n));
         }
     }
-    int pktSize4500 = _udp4500.parsePacket();
-    if (pktSize4500 > 0) {
+    for (int q = 0; q < 16; ++q) {
+        int pktSize4500 = _udp4500.parsePacket();
+        if (pktSize4500 <= 0) break;
         static uint8_t buf[1600];
         int n = _udp4500.read(buf, sizeof(buf));
         if (n > 1) {

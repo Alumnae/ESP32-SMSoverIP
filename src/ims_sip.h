@@ -59,7 +59,9 @@ public:
                          const SipAuthChallenge *auth, const char *authResponseHex,
                          const char *autsBase64,
                          const char *cnonce, uint32_t nc,
-                         char *out, size_t outMax);
+                         char *out, size_t outMax,
+                         bool useTcp = false);
+    size_t buildSubscribeReg(const SimIdentity &id, const char *localIp, char *out, size_t outMax);
 
     // Build SIP MESSAGE carrying binary RP-DATA (application/vnd.3gpp.sms).
     size_t buildSmsMessage(const SimIdentity &id, const char *localIp, const char *serviceCentre,
@@ -92,14 +94,14 @@ public:
     size_t buildInvite(const SimIdentity &id, const char *localIp, const char *toNumber,
                        char *callIdOut, size_t callIdMax,
                        uint32_t &fromTagOut, uint32_t &cseqOut,
-                       char *out, size_t outMax);
+                       char *out, size_t outMax, bool useTcp = false);
     size_t buildAck(const SimIdentity &id, const char *localIp, const char *reqUri,
                     const char *toHdr, const char *fromTag,
                     const char *callId, uint32_t cseqNum,
-                    char *out, size_t outMax);
+                    char *out, size_t outMax, bool useTcp = false);
     size_t buildBye(const SimIdentity &id, const char *localIp, const char *reqUri,
                     const char *toHdr, const char *fromHdr,
-                    const char *callId, char *out, size_t outMax);
+                    const char *callId, char *out, size_t outMax, bool useTcp = false);
 
     const char *serviceRoute() const { return _serviceRoute; }
     const char *securityVerify() const { return _securityVerify; }

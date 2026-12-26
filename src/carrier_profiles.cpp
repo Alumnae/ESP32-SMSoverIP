@@ -63,6 +63,7 @@ constexpr KnownPlmn kKnownPlmns[] = {
     {"424", "02", "e& UAE"}, {"424", "03", "du UAE"},
     {"286", "01", "Turkcell Türkiye"}, {"286", "02", "Vodafone Türkiye"}, {"286", "03", "Türk Telekom Türkiye"},
     {"222", "99", "WindTre Italy"}, {"234", "33", "EE UK"}, {"310", "150", "Cricket Wireless"},
+    {"255", "06", "lifecell UA"},
 };
 
 } // namespace
@@ -101,6 +102,9 @@ void CarrierProfileManager::seedKnownCatalog() {
         snprintf(p.mnc, sizeof(p.mnc), "%s", known.mnc);
         snprintf(p.name, sizeof(p.name), "%s", known.name);
         applyVoxiSmsDefaults(p);
+        if (strcmp(p.mcc, "255") == 0 && strcmp(p.mnc, "06") == 0) {
+            p.useCertReq = false; // lifecell ePDG rejects CERTREQ with NOTIFY=7 (INVALID_SYNTAX)
+        }
         _items[_count++] = p;
         changed = true;
     }

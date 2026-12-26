@@ -31,6 +31,7 @@ private:
     CarrierProfileManager &_carriers;
     uint8_t _rpMsgRef = 1;
     uint8_t _tpMsgRef = 1;
+    bool _caUploadOk = false;
     WebServer _server{80};
 
     void handleRoot();

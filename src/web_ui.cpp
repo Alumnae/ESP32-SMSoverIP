@@ -1,16 +1,20 @@
 #include "web_ui.h"
 
+#include <LittleFS.h>
 #include <WiFi.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "config.h"
+#include "mbedtls/x509_crt.h"
 #include "telegram_bot.h"
 #include "voicemail.h"
 
 extern TelegramBot &appTelegram();
 extern VoicemailManager &appVoicemail();
 extern String appNowTimestamp();
+uint8_t g_caUpBuf[4096];
+size_t g_caUpLen = 0;
 
 namespace {
 
@@ -92,15 +96,15 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
 
   <div class="app-layout">
   <nav class="side-nav" aria-label="Sezioni">
-    <button type="button" class="nav-button active" data-page="status" data-i18n="sim_status">Stato SIM</button>
-    <button type="button" class="nav-button" data-page="profiles" data-i18n="profiles_title">Profili SIM</button>
-    <button type="button" class="nav-button" data-page="sms">SMS over IP</button>
-    <button type="button" class="nav-button" data-page="vowifi" data-i18n="connection_title">Stato VoWiFi</button>
-    <button type="button" class="nav-button" data-page="logs">Log</button>
-    <button type="button" class="nav-button" data-page="calls" data-i18n="calls_title">Chiamate</button>
-    <button type="button" class="nav-button" data-page="telegram" data-i18n="tg_title">Telegram</button>
-    <button type="button" class="nav-button" data-page="carriers" data-i18n="carriers_title">Operatori</button>
-    <button type="button" class="nav-button" data-page="apdu" data-i18n="apdu_title">APDU</button>
+    <button type="button" class="nav-button active" data-page="status" data-i18n="nav_sim">SIM</button>
+    <button type="button" class="nav-button" data-page="profiles" data-i18n="nav_profiles">Profiles</button>
+    <button type="button" class="nav-button" data-page="vowifi" data-i18n="nav_status">Status</button>
+    <button type="button" class="nav-button" data-page="calls" data-i18n="nav_calls">Callings</button>
+    <button type="button" class="nav-button" data-page="sms" data-i18n="nav_sms">SMS</button>
+    <button type="button" class="nav-button" data-page="telegram" data-i18n="nav_tg">Telegram Bot</button>
+    <button type="button" class="nav-button" data-page="carriers" data-i18n="nav_carriers">Carrier Profiles</button>
+    <button type="button" class="nav-button" data-page="logs" data-i18n="nav_log">Log</button>
+    <button type="button" class="nav-button" data-page="apdu" data-i18n="nav_apdu">APDU Console</button>
   </nav>
   <main class="page-stage">
   <div id="page-status" class="card page-view active">
@@ -120,7 +124,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     <div style="overflow-x:auto">
       <table>
         <thead><tr><th data-i18n="th_profile">Profilo / Provider</th><th data-i18n="th_iccid">ICCID</th><th data-i18n="th_state">Stato</th><th data-i18n="th_actions">Azioni</th></tr></thead>
-        <tbody id="profBody"><tr><td colspan="4" style="color:#94a3b8">Caricamento...</td></tr></tbody>
+        <tbody id="profBody"><tr><td colspan="4" style="color:#94a3b8" data-i18n="loading">Caricamento...</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -148,6 +152,9 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     </div>
     <div id="logStatus" role="status"></div>
     <pre id="vwLog" style="height:60vh;min-height:240px;white-space:pre-wrap;overflow-wrap:anywhere;color:#93c5fd">-</pre>
+    <div class="row" style="margin-top:8px">
+      <button class="bad sm" onclick="rebootEsp32()" data-i18n="btn_reboot">Riavvia ESP32</button>
+    </div>
   </div>
   <div id="page-sms" class="card page-view">
     <strong>SMS over IP</strong>
@@ -172,7 +179,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     <div style="overflow-x:auto;margin-top:6px">
       <table>
         <thead><tr><th data-i18n="th_type">Tipo</th><th data-i18n="th_contact">Contatto</th><th data-i18n="th_time">Ora</th><th data-i18n="th_message">Messaggio</th><th data-i18n="th_delete">Elimina</th></tr></thead>
-        <tbody id="smsBody"><tr><td colspan="5" style="color:#94a3b8">Nessun SMS salvato.</td></tr></tbody>
+        <tbody id="smsBody"><tr><td colspan="5" style="color:#94a3b8" data-i18n="no_sms">Nessun SMS salvato.</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -182,9 +189,18 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <strong data-i18n="calls_title">Chiamate VoWiFi (auto-risposta 5s / dialer auto-BYE)</strong>
       <span class="badge off" id="callStateBadge">IDLE</span>
     </div>
+    <div id="callTimerBox" style="display:none;margin:10px 0;padding:12px 14px;border-radius:12px;background:#0f172a;border:1px solid #334155;text-align:center">
+      <div id="callTimerPeer" class="mono" style="font-size:15px;color:#e2e8f0;font-weight:600">—</div>
+      <div id="callTimerLabel" style="font-size:12px;color:#94a3b8;margin-top:2px">In chiamata…</div>
+      <div id="callTimerClock" class="mono" style="font-size:32px;font-weight:700;letter-spacing:1px;color:#22c55e;margin-top:4px">00:00</div>
+      <div style="display:flex;justify-content:center;gap:8px;margin-top:10px;flex-wrap:wrap">
+        <button type="button" id="btnLiveSpk" class="sec sm" onclick="toggleLiveAudio()">🔊 Audio live</button>
+        <button type="button" id="btnLiveMic" class="sec sm" onclick="toggleLiveMic()">🎤 Microfono</button>
+      </div>
+    </div>
     <div class="row">
       <input type="text" id="callTo" inputmode="tel" autocomplete="off" maxlength="40"
-             aria-label="Numero o codice USSD" placeholder="Numero o codice USSD" style="max-width:240px">
+             data-i18n-ph="ph_call_to" aria-label="Numero o codice USSD" placeholder="Numero o codice USSD" style="max-width:240px">
       <button class="ok" onclick="dialCall()" data-i18n="btn_dial">Chiama (auto-BYE)</button>
       <button class="bad" onclick="hangupCall()" data-i18n="btn_hangup">Riaggancia</button>
       <button class="sec sm" onclick="loadCalls()" data-i18n="btn_refresh">Aggiorna</button>
@@ -192,45 +208,60 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
     <div id="callKeypad" class="keypad" aria-label="Tastierino"></div>
     <div class="row"><button class="sec sm" onclick="dialKey('+')">+</button>
       <button class="sec sm" onclick="dialKey('⌫')">⌫</button>
-      <button onclick="sendUssd(false)">Invia USSD</button></div>
+      <button onclick="sendUssd(false)" data-i18n="btn_ussd">Invia USSD</button>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px;margin-left:auto"><span data-i18n="vm_max">Max (s)</span>:
+        <select id="vmMaxSec" onchange="saveVm()" style="width:110px">
+          <option value="0" data-i18n="vm_manual">0s (manuale)</option>
+          <option value="5">5s</option>
+          <option value="10">10s</option>
+          <option value="15">15s</option>
+          <option value="30">30s</option>
+          <option value="35">35s</option>
+          <option value="45">45s</option>
+          <option value="50">50s</option>
+          <option value="60" selected>60s</option>
+          <option value="90">90s</option>
+        </select>
+      </label></div>
     <pre id="ussdResult" role="status" style="display:none;white-space:pre-wrap"></pre>
     <form id="ussdReplyForm" class="row" style="display:none" onsubmit="event.preventDefault(); sendUssd(true)">
-      <input type="text" id="ussdReply" maxlength="80" autocomplete="off" aria-label="Risposta USSD" placeholder="Risposta USSD">
-      <button type="submit">Rispondi</button>
+      <input type="text" id="ussdReply" maxlength="80" autocomplete="off" data-i18n-ph="ph_ussd_reply" aria-label="Risposta USSD" placeholder="Risposta USSD">
+      <button type="submit" data-i18n="btn_reply">Rispondi</button>
     </form>
     <div style="overflow-x:auto;margin-top:8px">
       <table>
         <thead><tr><th data-i18n="th_type">Tipo</th><th data-i18n="th_number">Numero</th><th data-i18n="th_state">Stato</th><th data-i18n="th_time">Ora</th></tr></thead>
-        <tbody id="callBody"><tr><td colspan="4" style="color:#94a3b8">Nessuna chiamata registrata.</td></tr></tbody>
+        <tbody id="callBody"><tr><td colspan="4" style="color:#94a3b8" data-i18n="no_calls">Nessuna chiamata registrata.</td></tr></tbody>
       </table>
     </div>
     <hr style="border:0;border-top:1px solid #334155;margin:14px 0">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-      <strong>Segreteria VoWiFi</strong>
-      <span class="badge off" id="vmStateBadge">OFF</span>
+      <strong data-i18n="vm_title">Segreteria VoWiFi</strong>
+      <div style="display:flex;gap:8px;align-items:center">
+        <label class="switch" aria-label="Segreteria VoWiFi">
+          <input type="checkbox" role="switch" id="vmEnabled" onchange="saveVm()">
+          <span id="vmToggleText">OFF</span>
+        </label>
+        <button class="sec sm" onclick="loadVm()" data-i18n="btn_refresh">Aggiorna</button>
+      </div>
     </div>
     <div class="row" style="margin-top:6px">
-      <label style="font-size:12px;display:flex;align-items:center;gap:4px"><input type="checkbox" id="vmEnabled"> Attiva</label>
-      <label style="font-size:12px;display:flex;align-items:center;gap:4px">Max (s): <input type="number" id="vmMaxSec" min="5" max="90" value="30" style="width:68px"></label>
-      <label style="font-size:12px;display:flex;align-items:center;gap:4px">Auto-termina (s, 0=manuale): <input type="number" id="vmAutoHangup" min="0" max="120" value="5" style="width:68px"></label>
-      <button class="sm" onclick="saveVm()">Salva</button>
-      <button class="sec sm" onclick="loadVm()">Aggiorna</button>
       <span id="vmSpace" style="font-size:12px;color:#94a3b8"></span>
     </div>
     <div class="row" style="margin-top:6px">
-      <input type="text" id="vmGreetText" maxlength="190" placeholder="Testo saluto (anteprima TTS nel browser)" style="flex:2;min-width:200px">
-      <button class="sec sm" onclick="previewVmTts()">Anteprima TTS</button>
+      <input type="text" id="vmGreetText" maxlength="190" data-i18n-ph="ph_vm_greet" placeholder="Testo saluto (anteprima TTS nel browser)" style="flex:2;min-width:200px">
+      <button class="sec sm" onclick="previewVmTts()" data-i18n="btn_vm_tts">Anteprima TTS</button>
       <label class="sec sm" style="display:inline-flex;align-items:center;padding:6px 10px;border-radius:6px;background:#334155;color:#f1f5f9;font-size:12px;cursor:pointer">
-        Carica audio<input type="file" id="vmGreetFile" accept="audio/*" style="display:none" onchange="uploadVmGreeting(this)">
+        <span data-i18n="btn_vm_upload">Carica audio</span><input type="file" id="vmGreetFile" accept="audio/*" style="display:none" onchange="uploadVmGreeting(this)">
       </label>
-      <button class="bad sm" onclick="resetVmGreeting()">Tono default</button>
+      <button class="bad sm" onclick="resetVmGreeting()" data-i18n="btn_vm_default">Tono default</button>
     </div>
     <div id="vmGreetInfo" style="font-size:12px;color:#94a3b8;margin-top:2px"></div>
     <audio id="vmPlayer" controls style="width:100%;margin-top:8px;display:none"></audio>
     <div style="overflow-x:auto;margin-top:8px">
       <table>
-        <thead><tr><th>Mittente</th><th>Data</th><th>Durata</th><th>Azioni</th></tr></thead>
-        <tbody id="vmBody"><tr><td colspan="4" style="color:#94a3b8">Nessun messaggio in segreteria.</td></tr></tbody>
+        <thead><tr><th data-i18n="th_sender">Mittente</th><th data-i18n="th_date">Data</th><th data-i18n="th_duration">Durata</th><th data-i18n="th_actions">Azioni</th></tr></thead>
+        <tbody id="vmBody"><tr><td colspan="4" style="color:#94a3b8" data-i18n="vm_empty">Nessun messaggio in segreteria.</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -266,10 +297,10 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <button class="sec sm" onclick="loadCarriers()" data-i18n="btn_reload">Ricarica</button>
     </div>
     <form class="row" onsubmit="event.preventDefault(); saveSipImei()">
-      <label for="sipImei">IMEI SIP del dispositivo</label>
+      <label for="sipImei" data-i18n="sip_imei_label">IMEI SIP del dispositivo</label>
       <input type="text" id="sipImei" inputmode="numeric" pattern="[0-9]{15}" maxlength="15"
-             autocomplete="off" placeholder="15 cifre" style="max-width:180px">
-      <button class="sec sm" type="submit">Salva IMEI</button>
+             autocomplete="off" data-i18n-ph="ph_imei" placeholder="15 cifre" style="max-width:180px">
+      <button class="sec sm" type="submit" data-i18n="btn_save_imei">Salva IMEI</button>
       <span id="sipImeiStatus" role="status"></span>
     </form>
     <div class="row">
@@ -293,13 +324,27 @@ static const char kIndexHtml[] PROGMEM = R"HTML(<!doctype html>
       <label style="font-size:12px"><input type="checkbox" id="cpInit" checked> INIT_CNT</label>
       <label style="font-size:12px"><input type="checkbox" id="cpSecAgree"> SEC_AGREE initially</label>
       <button class="ok sm" onclick="saveCarrier()" data-i18n="btn_save_prof">Salva profilo</button>
-      <button class="sec sm" onclick="newCarrier()">Nuovo / Pulisci</button>
+      <button class="sec sm" onclick="newCarrier()" data-i18n="btn_new_clear">Nuovo / Pulisci</button>
     </div>
     <div style="overflow-x:auto;margin-top:8px">
       <table>
         <thead><tr><th data-i18n="th_plmn">PLMN</th><th data-i18n="th_name">Nome</th><th data-i18n="th_apn_port">APN / Porta</th><th data-i18n="th_flags">Flag</th><th>SMS SIP target</th><th></th></tr></thead>
         <tbody id="carrierBody"></tbody>
       </table>
+    </div>
+    <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong style="font-size:13px" data-i18n="ca_title">Certificato CA ePDG (opzionale, DER/PEM)</strong>
+        <button class="sec sm" onclick="loadCaCerts()" data-i18n="btn_refresh">Aggiorna</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <input type="text" id="caMcc" placeholder="MCC (es. 222)" maxlength="3" style="max-width:110px">
+        <input type="text" id="caMnc" placeholder="MNC (es. 01)" maxlength="3" style="max-width:110px">
+        <label class="btn sec sm" style="display:inline-flex;align-items:center;padding:6px 10px;border-radius:6px;background:#334155;color:#f1f5f9;cursor:pointer;font-size:12px">
+          <span data-i18n="btn_upload_ca">Carica CA (.crt/.pem/.der)</span><input type="file" id="caFile" accept=".crt,.cer,.pem,.der" style="display:none" onchange="uploadCaCert(this)">
+        </label>
+      </div>
+      <div id="caList" style="margin-top:6px;font-size:12px;color:#94a3b8" data-i18n="ca_empty">Nessuna CA personalizzata caricata.</div>
     </div>
   </div>
 
@@ -369,16 +414,16 @@ async function loadProfiles() {
   const d = await r.json();
   error.textContent = d.error || '';
   if (!d.profiles || d.profiles.length === 0) {
-    body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Nessun profilo trovato.</td></tr>';
+    body.innerHTML = `<tr><td colspan="4" style="color:#94a3b8">${esc(t('no_profiles'))}</td></tr>`;
     return;
   }
   body.innerHTML = d.profiles.map(p => {
-    const title = p.nickname || p.name || '(Senza nome)';
+    const title = p.nickname || p.name || t('unnamed');
     const sub = p.provider ? `<div style="color:#94a3b8;font-size:12px">${p.provider}</div>` : '';
-    const st = p.enabled ? '<span class="badge on">ENABLED</span>' : '<span class="badge off">DISABLED</span>';
+    const st = p.enabled ? `<span class="badge on">${esc(t('enabled_badge'))}</span>` : `<span class="badge off">${esc(t('disabled_badge'))}</span>`;
     const toggle = p.enabled
-      ? `<button class="sec sm" onclick="act('/api/profiles/disable',{iccid:'${p.iccid}'},'Disabilitare il profilo attivo?')">Disable</button>`
-      : `<button class="ok sm" onclick="act('/api/profiles/enable',{iccid:'${p.iccid}'},'Attivare questo profilo (con reset card)?')">Enable</button>`;
+      ? `<button class="sec sm" onclick="act('/api/profiles/disable',{iccid:'${p.iccid}'},${JSON.stringify(t('confirm_disable_prof'))})">${esc(t('btn_disable'))}</button>`
+      : `<button class="ok sm" onclick="act('/api/profiles/enable',{iccid:'${p.iccid}'},${JSON.stringify(t('confirm_enable_prof'))})">${esc(t('btn_enable'))}</button>`;
     return `<tr>
       <td><div><strong>${title}</strong></div>${sub}</td>
       <td class="mono">${p.iccid}</td>
@@ -466,6 +511,16 @@ async function loadConnectionLog() {
     if (revision === logRevision) status.textContent = t('log_error');
   }
 }
+async function rebootEsp32() {
+  if (!confirm('Riavviare ESP32?')) return;
+  try {
+    await fetch('/api/system/reboot', { method:'POST' });
+    toast('Riavvio ESP32 in corso...');
+    setTimeout(() => location.reload(), 6000);
+  } catch {
+    toast('Errore riavvio ESP32', true);
+  }
+}
 async function clearConnectionLog() {
   if (logClearing || !confirm(t('clear_log_confirm'))) return;
   logClearing = true;
@@ -492,7 +547,7 @@ async function loadSms() {
     if (sequence !== smsLoadSequence) return;
     const body = document.getElementById('smsBody');
     if (!d.messages || d.messages.length === 0) {
-      body.innerHTML = '<tr><td colspan="5" style="color:#94a3b8">Nessun SMS salvato.</td></tr>';
+      body.innerHTML = `<tr><td colspan="5" style="color:#94a3b8">${esc(t('no_sms'))}</td></tr>`;
     } else {
       body.innerHTML = d.messages.slice().reverse().map(m => {
         const dirBadge = m.outgoing
@@ -555,6 +610,29 @@ async function sendSms() {
   toast(d.ok ? (d.sent ? 'SMS inviato via IMS' : 'SMS salvato (codificato)') : (d.error || 'Errore'), !d.ok);
   await loadSms();
 }
+let callTimerBaseSec = 0;
+let callTimerSyncedAt = 0;
+let callTimerActive = false;
+let callTimerConnected = false;
+let callTimerTick = null;
+function fmtCallDur(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+}
+function updateCallClock() {
+  const clock = document.getElementById('callTimerClock');
+  if (!clock || !callTimerActive) return;
+  if (!callTimerConnected) {
+    clock.textContent = '--:--';
+    clock.style.color = '#fbbf24';
+    return;
+  }
+  const el = callTimerBaseSec + Math.floor((Date.now() - callTimerSyncedAt) / 1000);
+  clock.textContent = fmtCallDur(el);
+  clock.style.color = '#22c55e';
+}
 async function loadCalls() {
   const r = await fetch('/api/calls');
   const d = await r.json();
@@ -562,9 +640,32 @@ async function loadCalls() {
   const badge = document.getElementById('callStateBadge');
   badge.textContent = d.state + (d.peer ? ' ' + d.peer : '');
   badge.className = 'badge ' + (d.state === 'IDLE' ? 'off' : 'on');
+  const box = document.getElementById('callTimerBox');
+  if (d.state === 'IDLE') {
+    callTimerActive = false;
+    callTimerConnected = false;
+    if (box) box.style.display = 'none';
+    if (callTimerTick) { clearInterval(callTimerTick); callTimerTick = null; }
+  } else {
+    callTimerActive = true;
+    callTimerConnected = !!d.connected;
+    callTimerBaseSec = d.elapsedSec || 0;
+    callTimerSyncedAt = Date.now();
+    if (box) box.style.display = 'block';
+    document.getElementById('callTimerPeer').textContent = d.peer || '—';
+    document.getElementById('callTimerLabel').textContent =
+      d.connected ? (d.state === 'IN_ANSWERED' ? 'In chiamata' : 'In corso (early media)') : 'Chiamata in uscita…';
+    updateCallClock();
+    if (!callTimerTick) {
+      callTimerTick = setInterval(() => {
+        updateCallClock();
+        if (Math.floor((Date.now() - callTimerSyncedAt) / 1000) >= 2) loadCalls().catch(()=>{});
+      }, 1000);
+    }
+  }
   const body = document.getElementById('callBody');
   if (!d.calls || d.calls.length === 0) {
-    body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Nessuna chiamata registrata.</td></tr>';
+    body.innerHTML = `<tr><td colspan="4" style="color:#94a3b8">${esc(t('no_calls'))}</td></tr>`;
   } else {
     body.innerHTML = d.calls.slice().reverse().map(c =>
       `<tr><td><span class="badge ${c.outgoing?'on':'off'}">${c.outgoing?'TX':'RX'}</span></td>` +
@@ -580,7 +681,192 @@ async function dialCall() {
   toast(d.ok ? 'INVITE inviato (auto-BYE su risposta)' : (d.error || 'Errore'), !d.ok);
   await loadCalls();
 }
-function dialKey(key) {
+function alawToPcmJs(a) {
+  a ^= 0x55;
+  let t = (a & 0x0F) << 4;
+  const seg = (a & 0x70) >> 4;
+  if (seg === 0) t += 8;
+  else if (seg === 1) t += 0x108;
+  else { t += 0x108; t <<= (seg - 1); }
+  return (a & 0x80) ? t : -t;
+}
+function ulawToPcmJs(u) {
+  u = (~u) & 0xFF;
+  let t = ((u & 0x0F) << 3) + 0x84;
+  t <<= ((u & 0x70) >> 4);
+  return (u & 0x80) ? (0x84 - t) : (t - 0x84);
+}
+let liveWs = null, liveCtx = null, liveSpkNode = null;
+let liveMicStream = null, liveMicNode = null, liveMicOn = false;
+function toggleLiveAudio() {
+  const btn = document.getElementById('btnLiveSpk');
+  if (liveWs) {
+    if (liveMicOn) toggleLiveMic();
+    if (liveSpkNode) { liveSpkNode.disconnect(); liveSpkNode = null; }
+    liveWs.close();
+    liveWs = null;
+    if (btn) btn.textContent = '🔊 Audio live';
+    toast('Audio live disattivato');
+    return;
+  }
+  if (!liveCtx) liveCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (liveCtx.state === 'suspended') liveCtx.resume();
+  // Continuous ring-buffer playback (8 kHz -> device rate, linear interpolation, soft underrun fade).
+  const RING = 16000; // 2 s @ 8 kHz
+  const ring = new Float32Array(RING);
+  let rIdx = 0, wIdx = 0, fill = 0, primed = false;
+  let frac = 0, lastS = 0, prevOut = 0;
+  const step = 8000.0 / liveCtx.sampleRate;
+  if (liveSpkNode) { liveSpkNode.disconnect(); liveSpkNode = null; }
+  liveSpkNode = liveCtx.createScriptProcessor(1024, 0, 1);
+  liveSpkNode.onaudioprocess = (ev) => {
+    const out = ev.outputBuffer.getChannelData(0);
+    if (!primed) {
+      if (fill >= 1280) primed = true; // 160 ms pre-buffer
+      else { out.fill(0); return; }
+    }
+    for (let i = 0; i < out.length; i++) {
+      if (fill > 1) {
+        const s0 = ring[rIdx];
+        const s1 = ring[(rIdx + 1) % RING];
+        prevOut = s0 + (s1 - s0) * frac;
+        out[i] = prevOut;
+        frac += step;
+        while (frac >= 1.0) {
+          frac -= 1.0;
+          lastS = ring[rIdx];
+          rIdx = (rIdx + 1) % RING;
+          fill--;
+          if (fill <= 1) break;
+        }
+      } else {
+        // Soft exponential fade-out on underrun (zero click/pop)
+        prevOut *= 0.92;
+        out[i] = prevOut;
+        if (Math.abs(prevOut) < 0.0005) primed = false;
+      }
+    }
+  };
+  liveSpkNode.connect(liveCtx.destination);
+  const wsProto = (location.protocol === 'https:') ? 'wss://' : 'ws://';
+  liveWs = new WebSocket(wsProto + location.hostname + ':81/');
+  liveWs.binaryType = 'arraybuffer';
+  liveWs.onopen = () => {
+    if (btn) btn.textContent = '🔊 Audio ON';
+    toast('Audio live connesso');
+  };
+  liveWs.onclose = () => {
+    if (liveSpkNode) { liveSpkNode.disconnect(); liveSpkNode = null; }
+    liveWs = null;
+    if (btn) btn.textContent = '🔊 Audio live';
+  };
+  liveWs.onerror = () => toast('Errore connessione audio WebSocket (:81)', true);
+  let liveRxFrames = 0;
+  liveWs.onmessage = (ev) => {
+    const bytes = new Uint8Array(ev.data);
+    if (bytes.length < 2 || !liveCtx) return;
+    if (liveCtx.state === 'suspended') liveCtx.resume().catch(()=>{});
+    liveRxFrames++;
+    if (btn && (liveRxFrames % 5 === 1)) btn.textContent = '🔊 Audio ON (' + liveRxFrames + ')';
+    const pt = bytes[0];
+    for (let i = 1; i < bytes.length; i++) {
+      const s = ((pt === 8) ? alawToPcmJs(bytes[i]) : ulawToPcmJs(bytes[i])) / 32768.0;
+      if (fill < RING - 1) {
+        ring[wIdx] = s;
+        wIdx = (wIdx + 1) % RING;
+        fill++;
+      } else {
+        rIdx = (rIdx + 1) % RING;
+        ring[wIdx] = s;
+        wIdx = (wIdx + 1) % RING;
+      }
+    }
+    // Trim excess drift (> 480 ms) so live audio stays snappy.
+    if (fill > 3840) {
+      const drop = fill - 1600;
+      rIdx = (rIdx + drop) % RING;
+      fill = 1600;
+    }
+  };
+}
+async function toggleLiveMic() {
+  const btn = document.getElementById('btnLiveMic');
+  if (liveMicOn) {
+    liveMicOn = false;
+    if (liveMicNode) { liveMicNode.disconnect(); liveMicNode = null; }
+    if (liveMicStream) { liveMicStream.getTracks().forEach(tr => tr.stop()); liveMicStream = null; }
+    if (btn) btn.textContent = '🎤 Microfono';
+    return;
+  }
+  if (!liveWs || liveWs.readyState !== 1) toggleLiveAudio();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast('Microfono bloccato dal browser su http:// (usa HTTPS o flag Chrome)', true);
+    return;
+  }
+  try {
+    liveMicStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    if (!liveCtx) liveCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = liveCtx.createMediaStreamSource(liveMicStream);
+    const proc = liveCtx.createScriptProcessor(1024, 1, 1);
+    const ratio = liveCtx.sampleRate / 8000.0;
+    let carry = 0;
+    let outChunk = [];
+    proc.onaudioprocess = (e) => {
+      if (!liveMicOn || !liveWs || liveWs.readyState !== 1) return;
+      const inp = e.inputBuffer.getChannelData(0);
+      while (carry < inp.length) {
+        outChunk.push(pcmToUlawJs(inp[Math.floor(carry)]));
+        carry += ratio;
+        if (outChunk.length >= 160) {
+          const pkt = new Uint8Array(1 + outChunk.length);
+          pkt[0] = 0; // PCMU u-law
+          pkt.set(outChunk, 1);
+          liveWs.send(pkt);
+          outChunk = [];
+        }
+      }
+      carry -= inp.length;
+    };
+    src.connect(proc);
+    proc.connect(liveCtx.destination);
+    liveMicNode = proc;
+    liveMicOn = true;
+    if (btn) btn.textContent = '🎤 Mic ON';
+    toast('Microfono live attivo');
+  } catch (e) {
+    toast('Accesso microfono negato o non HTTPS', true);
+  }
+}
+function playLocalDtmf(key) {
+  const map = {'1':[697,1209],'2':[697,1336],'3':[697,1477],'4':[770,1209],'5':[770,1336],'6':[770,1477],'7':[852,1209],'8':[852,1336],'9':[852,1477],'*':[941,1209],'0':[941,1336],'#':[941,1477]};
+  if (!map[key]) return;
+  try {
+    if (!liveCtx) liveCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (liveCtx.state === 'suspended') liveCtx.resume();
+    const [f1, f2] = map[key];
+    const now = liveCtx.currentTime;
+    const g = liveCtx.createGain();
+    g.gain.setValueAtTime(0.08, now);
+    g.connect(liveCtx.destination);
+    for (const f of [f1, f2]) {
+      const o = liveCtx.createOscillator();
+      o.frequency.value = f;
+      o.connect(g);
+      o.start(now);
+      o.stop(now + 0.14);
+    }
+  } catch {}
+}
+async function dialKey(key) {
+  if (callTimerActive && /^[0-9*#]$/.test(key)) {
+    playLocalDtmf(key);
+    try {
+      const r = await fetch('/api/calls/dtmf', { method:'POST', body:new URLSearchParams({ digit: key }) });
+      const d = await r.json();
+      toast(d.ok ? ('DTMF ' + key + ' inviato') : (d.error || 'Errore DTMF'), !d.ok);
+    } catch { toast('Errore DTMF', true); }
+    return;
+  }
   const input = document.getElementById('callTo');
   if (key === '⌫') input.value = input.value.slice(0, -1);
   else if (input.value.length < input.maxLength) input.value += key;
@@ -630,18 +916,27 @@ function esc(s) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
+function selectClosestOpt(id, val) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  let best = el.options[0].value, bestDiff = 9999;
+  for (const opt of el.options) {
+    const df = Math.abs(parseInt(opt.value, 10) - val);
+    if (df < bestDiff) { bestDiff = df; best = opt.value; }
+  }
+  el.value = best;
+}
 async function loadVm() {
   try {
     const r = await fetch('/api/vm');
     const d = await r.json();
-    document.getElementById('vmEnabled').checked = !!d.enabled;
-    document.getElementById('vmMaxSec').value = d.maxDurationSec || 30;
-    document.getElementById('vmAutoHangup').value = (d.autoHangupSec !== undefined) ? d.autoHangupSec : 5;
+    const vmEn = !!d.enabled;
+    document.getElementById('vmEnabled').checked = vmEn;
+    selectClosestOpt('vmMaxSec', d.autoHangupSec === 0 ? 0 : (d.maxDurationSec || 60));
     const gt = document.getElementById('vmGreetText');
     if (document.activeElement !== gt) gt.value = d.greetingText || '';
-    const b = document.getElementById('vmStateBadge');
-    b.textContent = d.enabled ? (d.state === 'IDLE' ? 'ON' : d.state) : 'OFF';
-    b.className = 'badge ' + (d.enabled ? 'on' : 'off');
+    const vt = document.getElementById('vmToggleText');
+    if (vt) vt.textContent = vmEn ? (d.state === 'IDLE' ? 'ON' : d.state) : 'OFF';
     const freeKb = Math.round((d.freeBytes || 0) / 1024);
     const totKb = Math.round((d.totalBytes || 0) / 1024);
     document.getElementById('vmSpace').textContent = `Spazio libero: ${freeKb} / ${totKb} KB`;
@@ -650,23 +945,24 @@ async function loadVm() {
       : 'Saluto attivo: tono + beep predefinito offline';
     const body = document.getElementById('vmBody');
     if (!d.records || !d.records.length) {
-      body.innerHTML = '<tr><td colspan="4" style="color:#94a3b8">Nessun messaggio in segreteria.</td></tr>';
+      body.innerHTML = `<tr><td colspan="4" style="color:#94a3b8">${esc(t('vm_empty'))}</td></tr>`;
       return;
     }
     body.innerHTML = d.records.map(m =>
       `<tr><td>${esc(m.peer)}</td><td>${esc(m.timestamp)}</td><td>${m.durationSec}s</td>` +
-      `<td><button class="sm" onclick="playVm(${m.id})">Ascolta</button> ` +
-      `<a class="sec sm" style="padding:4px 8px;border-radius:6px;background:#334155;color:#f1f5f9;text-decoration:none;font-size:12px" href="/api/vm/play?id=${m.id}&dl=1">Scarica</a> ` +
-      `<button class="bad sm" onclick="delVm(${m.id})">Elimina</button></td></tr>`
+      `<td><button class="sm" onclick="playVm(${m.id})">${esc(t('btn_play'))}</button> ` +
+      `<a class="sec sm" style="padding:4px 8px;border-radius:6px;background:#334155;color:#f1f5f9;text-decoration:none;font-size:12px" href="/api/vm/play?id=${m.id}&dl=1">${esc(t('btn_download'))}</a> ` +
+      `<button class="bad sm" onclick="delVm(${m.id})">${esc(t('th_delete'))}</button></td></tr>`
     ).join('');
   } catch (e) { console.error('loadVm:', e); }
 }
 async function saveVm() {
   const enabled = document.getElementById('vmEnabled').checked ? '1' : '0';
-  const maxSec = document.getElementById('vmMaxSec').value || '30';
-  const autoHangupSec = document.getElementById('vmAutoHangup').value;
+  const sel = parseInt(document.getElementById('vmMaxSec').value || '60', 10);
+  const maxSec = String(sel === 0 ? 90 : sel);
+  const autoHangupSec = String(sel);
   const greetingText = document.getElementById('vmGreetText').value.trim();
-  const r = await fetch('/api/vm/config', { method:'POST', body:new URLSearchParams({ enabled, maxSec, autoHangupSec: autoHangupSec === '' ? '5' : autoHangupSec, greetingText }) });
+  const r = await fetch('/api/vm/config', { method:'POST', body:new URLSearchParams({ enabled, maxSec, autoHangupSec, greetingText }) });
   const d = await r.json();
   toast(d.ok ? 'Segreteria salvata' : (d.error || 'Errore'), !d.ok);
   await loadVm();
@@ -736,7 +1032,7 @@ async function loadSipImei() {
     field.disabled = false;
     document.getElementById('sipImeiStatus').textContent = '';
   } catch {
-    document.getElementById('sipImeiStatus').textContent = 'Impossibile leggere l’IMEI SIP.';
+    document.getElementById('sipImeiStatus').textContent = t('imei_read_err');
   }
 }
 async function saveSipImei() {
@@ -749,7 +1045,7 @@ async function saveSipImei() {
     const d = await r.json();
     status.textContent = d.ok ? 'Salvato. Usato dalla prossima registrazione IMS.' : d.error;
   } catch {
-    status.textContent = 'Impossibile salvare l’IMEI SIP.';
+    status.textContent = t('imei_save_err');
   } finally {
     field.disabled = false;
   }
@@ -799,6 +1095,44 @@ function newCarrier() {
   document.getElementById('cpInit').checked = true;
   document.getElementById('cpSecAgree').checked = false;
 }
+async function loadCaCerts() {
+  try {
+    const r = await fetch('/api/carriers/ca');
+    const d = await r.json();
+    const el = document.getElementById('caList');
+    if (!d.certs || !d.certs.length) {
+      el.textContent = t('ca_empty');
+      return;
+    }
+    el.innerHTML = d.certs.map(c =>
+      `<span style="display:inline-flex;align-items:center;gap:6px;margin:2px 8px 2px 0;padding:3px 8px;border:1px solid #334155;border-radius:6px">` +
+      `<b>${esc(c.mcc)}-${esc(c.mnc)}</b> (${c.bytes}B) ` +
+      `<button class="bad sm" style="padding:2px 6px;font-size:11px" onclick="delCaCert('${esc(c.mcc)}','${esc(c.mnc)}')">Elimina</button></span>`
+    ).join('');
+  } catch (e) { console.error('loadCaCerts:', e); }
+}
+async function uploadCaCert(input) {
+  const f = input.files && input.files[0];
+  input.value = '';
+  if (!f) return;
+  const mcc = (document.getElementById('caMcc').value || '').trim();
+  const mnc = (document.getElementById('caMnc').value || '').trim();
+  if (!/^[0-9]{3}$/.test(mcc) || !/^[0-9]{2,3}$/.test(mnc)) {
+    toast('Inserisci MCC (3 cifre) e MNC (2-3 cifre)', true);
+    return;
+  }
+  const fd = new FormData();
+  fd.append('file', f, f.name);
+  const r = await fetch(`/api/carriers/ca?mcc=${encodeURIComponent(mcc)}&mnc=${encodeURIComponent(mnc)}`, { method:'POST', body:fd });
+  const d = await r.json();
+  toast(d.ok ? `CA ${mcc}-${mnc} salvata in LittleFS` : (d.error || 'Errore CA'), !d.ok);
+  await loadCaCerts();
+}
+async function delCaCert(mcc, mnc) {
+  await fetch(`/api/carriers/ca?mcc=${encodeURIComponent(mcc)}&mnc=${encodeURIComponent(mnc)}`, { method:'DELETE' });
+  toast(`CA ${mcc}-${mnc} eliminata`);
+  await loadCaCerts();
+}
 async function saveCarrier() {
   const p = new URLSearchParams({
     mcc: document.getElementById('cpMcc').value.trim(),
@@ -831,6 +1165,12 @@ async function delCarrier(mcc, mnc) {
 }
 const I18N = {
   it: {
+    nav_sim:"SIM", nav_profiles:"Profili", nav_status:"Stato", nav_calls:"Chiamate", nav_sms:"SMS", nav_tg:"Bot Telegram", nav_carriers:"Operatori", nav_log:"Log", nav_apdu:"Console APDU",
+    loading:"Caricamento...", no_sms:"Nessun SMS salvato.", no_profiles:"Nessun profilo trovato.", unnamed:"(Senza nome)",
+    enabled_badge:"ATTIVO", disabled_badge:"DISATTIVO", btn_enable:"Abilita", btn_disable:"Disabilita",
+    confirm_disable_prof:"Disabilitare il profilo attivo?", confirm_enable_prof:"Attivare questo profilo (con reset card)?",
+    sip_imei_label:"IMEI SIP del dispositivo", ph_imei:"15 cifre", btn_save_imei:"Salva IMEI",
+    imei_read_err:"Impossibile leggere l'IMEI SIP.", imei_save_err:"Impossibile salvare l'IMEI SIP.",
     sim_status:"Stato eUICC & SIM attiva", btn_reset:"Reset & Leggi USIM", btn_refresh:"Aggiorna", profiles_title:"Profili installati",
     th_profile:"Profilo / Provider", th_iccid:"ICCID", th_state:"Stato", th_actions:"Azioni",
     connection_title:"Stato VoWiFi", connection_error:"Impossibile leggere lo stato VoWiFi.",
@@ -840,10 +1180,15 @@ const I18N = {
     ph_epdg:"Override FQDN ePDG (opzionale)", ph_sms_text:"Testo SMS (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Invia SMS",
     sms_archive:"Archivio SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Svuota tutto",
     th_type:"Tipo", th_contact:"Contatto", th_time:"Ora", th_message:"Messaggio", th_delete:"Elimina", th_number:"Numero",
-    calls_title:"Chiamate VoWiFi (auto-risposta 5s / dialer auto-BYE)", btn_dial:"Chiama (auto-BYE)", btn_hangup:"Riaggancia",
+    calls_title:"Chiamate VoWiFi", btn_dial:"Chiama", btn_hangup:"Riaggancia",
+    ph_call_to:"Numero o codice USSD", btn_ussd:"Invia USSD", ph_ussd_reply:"Risposta USSD", btn_reply:"Rispondi", no_calls:"Nessuna chiamata registrata.",
+    vm_title:"Segreteria VoWiFi", vm_on:"Attiva", vm_max:"Max (s)", vm_auto_hangup:"Auto-termina (s)", vm_manual:"0s (manuale)",
+    ph_vm_greet:"Testo saluto (anteprima TTS nel browser)", btn_vm_tts:"Anteprima TTS", btn_vm_upload:"Carica audio", btn_vm_default:"Tono default",
+    th_sender:"Mittente", th_date:"Data", th_duration:"Durata", vm_empty:"Nessun messaggio in segreteria.", btn_play:"Ascolta", btn_download:"Scarica",
     tg_title:"Routing Bot Telegram (API / QR)", tg_on:"Attivo", tg_pair:"Abbina con QR", tg_test:"Test", btn_save:"Salva",
     ph_tg_token:"Bot Token (123456:ABC...)", ph_tg_chat:"Chat ID (auto da QR)",
-    carriers_title:"Profili operatore (LittleFS)", btn_reload:"Ricarica", btn_save_prof:"Salva profilo",
+    carriers_title:"Profili operatore (LittleFS)", btn_reload:"Ricarica", btn_save_prof:"Salva profilo", btn_new_clear:"Nuovo / Pulisci",
+    ca_title:"Certificato CA ePDG (opzionale, DER/PEM)", btn_upload_ca:"Carica CA (.crt/.pem/.der)", ca_empty:"Nessuna CA personalizzata caricata.",
     ph_cp_name:"Nome", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Nome", th_apn_port:"APN / Porta", th_flags:"Flag",
     apdu_title:"Console APDU (ISO 7816-3 T=0)", btn_send_apdu:"Invia APDU", apdu_ready:"Pronto.",
     k_spec:"Spec SGP.22", k_iccid:"ICCID attivo", k_ims_dom:"Dominio IMS", k_wifi_ip:"IP Wi-Fi", k_heap:"Heap libero",
@@ -851,19 +1196,30 @@ const I18N = {
     k_ims:"Reg. IMS", k_msisdn:"Numero SIM", k_txrx:"TX / RX", k_err:"Ultimo Errore"
   },
   en: {
+    nav_sim:"SIM", nav_profiles:"Profiles", nav_status:"Status", nav_calls:"Callings", nav_sms:"SMS", nav_tg:"Telegram Bot", nav_carriers:"Carrier Profiles", nav_log:"Log", nav_apdu:"APDU Console",
+    loading:"Loading...", no_sms:"No SMS saved.", no_profiles:"No profiles found.", unnamed:"(Unnamed)",
+    enabled_badge:"ENABLED", disabled_badge:"DISABLED", btn_enable:"Enable", btn_disable:"Disable",
+    confirm_disable_prof:"Disable the active profile?", confirm_enable_prof:"Enable this profile (resets card)?",
+    sip_imei_label:"Device SIP IMEI", ph_imei:"15 digits", btn_save_imei:"Save IMEI",
+    imei_read_err:"Could not read SIP IMEI.", imei_save_err:"Could not save SIP IMEI.",
     sim_status:"eUICC & Active SIM Status", btn_reset:"Reset & Read USIM", btn_refresh:"Refresh", profiles_title:"Installed Profiles",
     th_profile:"Profile / Provider", th_iccid:"ICCID", th_state:"Status", th_actions:"Actions",
-    connection_title:"VoWiFi status", connection_error:"Could not load VoWiFi status.",
+    connection_title:"VoWiFi Status", connection_error:"Could not load VoWiFi status.",
     clear_log:"Clear log", clear_log_confirm:"Clear the entire log?", clear_log_error:"Could not clear the log.",
     log_full:"Log full (32 KiB). Clear it to resume logging.", log_error:"Could not load the log.",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Start VoWiFi", btn_stop:"Stop", log_title:"Console Log (SWu / IMS / SIP)",
     ph_epdg:"ePDG FQDN override (optional)", ph_sms_text:"SMS text (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Send SMS",
     sms_archive:"SMS Archive (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Clear All",
     th_type:"Type", th_contact:"Contact", th_time:"Time", th_message:"Message", th_delete:"Delete", th_number:"Number",
-    calls_title:"VoWiFi Calls (auto-answer 5s / auto-BYE dialer)", btn_dial:"Call (auto-BYE)", btn_hangup:"Hang Up",
+    calls_title:"VoWiFi Calls", btn_dial:"Call", btn_hangup:"Hang Up",
+    ph_call_to:"Number or USSD code", btn_ussd:"Send USSD", ph_ussd_reply:"USSD reply", btn_reply:"Reply", no_calls:"No calls recorded.",
+    vm_title:"VoWiFi Voicemail", vm_on:"Enabled", vm_max:"Max (s)", vm_auto_hangup:"Auto-hangup (s)", vm_manual:"0s (manual)",
+    ph_vm_greet:"Greeting text (browser TTS preview)", btn_vm_tts:"TTS Preview", btn_vm_upload:"Upload audio", btn_vm_default:"Default tone",
+    th_sender:"Sender", th_date:"Date", th_duration:"Duration", vm_empty:"No voicemail messages.", btn_play:"Play", btn_download:"Download",
     tg_title:"Telegram Bot Routing (API / QR)", tg_on:"Enabled", tg_pair:"Pair via QR", tg_test:"Test", btn_save:"Save",
     ph_tg_token:"Bot Token (123456:ABC...)", ph_tg_chat:"Chat ID (auto from QR)",
-    carriers_title:"Carrier Profiles (LittleFS)", btn_reload:"Reload", btn_save_prof:"Save Profile",
+    carriers_title:"Carrier Profiles (LittleFS)", btn_reload:"Reload", btn_save_prof:"Save Profile", btn_new_clear:"New / Clear",
+    ca_title:"ePDG CA Certificate (optional, DER/PEM)", btn_upload_ca:"Upload CA (.crt/.pem/.der)", ca_empty:"No custom CA uploaded.",
     ph_cp_name:"Name", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Name", th_apn_port:"APN / Port", th_flags:"Flags",
     apdu_title:"APDU Console (ISO 7816-3 T=0)", btn_send_apdu:"Send APDU", apdu_ready:"Ready.",
     k_spec:"SGP.22 Spec", k_iccid:"Active ICCID", k_ims_dom:"IMS Domain", k_wifi_ip:"Wi-Fi IP", k_heap:"Free Heap",
@@ -871,16 +1227,30 @@ const I18N = {
     k_ims:"IMS Reg", k_msisdn:"SIM Number", k_txrx:"TX / RX", k_err:"Last Error"
   },
   "zh-Hans": {
+    nav_sim:"SIM", nav_profiles:"配置文件", nav_status:"状态", nav_calls:"通话", nav_sms:"短信", nav_tg:"Telegram 机器人", nav_carriers:"运营商配置", nav_log:"日志", nav_apdu:"APDU 控制台",
+    loading:"加载中...", no_sms:"暂无短信。", no_profiles:"未找到配置文件。", unnamed:"（未命名）",
+    enabled_badge:"已启用", disabled_badge:"已禁用", btn_enable:"启用", btn_disable:"禁用",
+    confirm_disable_prof:"禁用当前配置文件？", confirm_enable_prof:"启用此配置文件（将重置卡片）？",
+    sip_imei_label:"设备 SIP IMEI", ph_imei:"15 位数字", btn_save_imei:"保存 IMEI",
+    imei_read_err:"无法读取 SIP IMEI。", imei_save_err:"无法保存 SIP IMEI。",
     sim_status:"eUICC 与当前 SIM 状态", btn_reset:"复位并读取 USIM", btn_refresh:"刷新", profiles_title:"已安装配置文件",
     th_profile:"配置文件 / 运营商", th_iccid:"ICCID", th_state:"状态", th_actions:"操作",
+    connection_title:"VoWiFi 状态", connection_error:"无法读取 VoWiFi 状态。",
+    clear_log:"清空日志", clear_log_confirm:"确定清空全部日志？", clear_log_error:"无法清空日志。",
+    log_full:"日志已满 (32 KiB)，请清空后继续记录。", log_error:"无法读取日志。",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"启动 VoWiFi", btn_stop:"停止", log_title:"运行日志 (SWu / IMS / SIP)",
     ph_epdg:"ePDG FQDN 覆盖（可选）", ph_sms_text:"短信内容 (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"发送短信",
     sms_archive:"短信记录 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"清空",
     th_type:"类型", th_contact:"联系人", th_time:"时间", th_message:"内容", th_delete:"删除", th_number:"号码",
-    calls_title:"VoWiFi 通话 (5秒自动接听 / 自动挂断)", btn_dial:"拨打 (自动挂断)", btn_hangup:"挂断",
+    calls_title:"VoWiFi 通话", btn_dial:"拨打", btn_hangup:"挂断",
+    ph_call_to:"号码或 USSD 代码", btn_ussd:"发送 USSD", ph_ussd_reply:"USSD 回复", btn_reply:"回复", no_calls:"暂无通话记录。",
+    vm_title:"VoWiFi 语音信箱", vm_on:"启用", vm_max:"最长 (秒)", vm_auto_hangup:"自动挂断 (秒)", vm_manual:"0秒（手动）",
+    ph_vm_greet:"问候语文本（浏览器 TTS 预览）", btn_vm_tts:"TTS 预览", btn_vm_upload:"上传音频", btn_vm_default:"默认提示音",
+    th_sender:"主叫", th_date:"日期", th_duration:"时长", vm_empty:"暂无语音留言。", btn_play:"播放", btn_download:"下载",
     tg_title:"Telegram 机器人路由 (API / 二维码)", tg_on:"启用", tg_pair:"二维码配对", tg_test:"测试", btn_save:"保存",
     ph_tg_token:"Bot Token (123456:ABC...)", ph_tg_chat:"Chat ID（扫码自动填入）",
-    carriers_title:"运营商配置 (LittleFS)", btn_reload:"重新加载", btn_save_prof:"保存配置",
+    carriers_title:"运营商配置 (LittleFS)", btn_reload:"重新加载", btn_save_prof:"保存配置", btn_new_clear:"新建 / 清空",
+    ca_title:"ePDG CA 证书（可选，DER/PEM）", btn_upload_ca:"上传 CA (.crt/.pem/.der)", ca_empty:"未上传自定义 CA 证书。",
     ph_cp_name:"名称", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"名称", th_apn_port:"APN / 端口", th_flags:"标志",
     apdu_title:"APDU 控制台 (ISO 7816-3 T=0)", btn_send_apdu:"发送 APDU", apdu_ready:"就绪。",
     k_spec:"SGP.22 版本", k_iccid:"当前 ICCID", k_ims_dom:"IMS 域名", k_wifi_ip:"Wi-Fi IP", k_heap:"可用内存",
@@ -888,16 +1258,30 @@ const I18N = {
     k_ims:"IMS 注册", k_msisdn:"本机号码", k_txrx:"发送 / 接收", k_err:"最近错误"
   },
   "zh-Hant": {
+    nav_sim:"SIM", nav_profiles:"設定檔", nav_status:"狀態", nav_calls:"通話", nav_sms:"簡訊", nav_tg:"Telegram 機器人", nav_carriers:"電信商設定", nav_log:"紀錄", nav_apdu:"APDU 主控台",
+    loading:"載入中...", no_sms:"尚無簡訊。", no_profiles:"找不到設定檔。", unnamed:"（未命名）",
+    enabled_badge:"已啟用", disabled_badge:"已停用", btn_enable:"啟用", btn_disable:"停用",
+    confirm_disable_prof:"停用目前設定檔？", confirm_enable_prof:"啟用此設定檔（將重設卡片）？",
+    sip_imei_label:"裝置 SIP IMEI", ph_imei:"15 位數字", btn_save_imei:"儲存 IMEI",
+    imei_read_err:"無法讀取 SIP IMEI。", imei_save_err:"無法儲存 SIP IMEI。",
     sim_status:"eUICC 與目前 SIM 狀態", btn_reset:"重設並讀取 USIM", btn_refresh:"重新整理", profiles_title:"已安裝設定檔",
     th_profile:"設定檔 / 電信商", th_iccid:"ICCID", th_state:"狀態", th_actions:"操作",
+    connection_title:"VoWiFi 狀態", connection_error:"無法讀取 VoWiFi 狀態。",
+    clear_log:"清空紀錄", clear_log_confirm:"確定清空全部紀錄？", clear_log_error:"無法清空紀錄。",
+    log_full:"紀錄已滿 (32 KiB)，請清空後繼續記錄。", log_error:"無法讀取紀錄。",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"啟動 VoWiFi", btn_stop:"停止", log_title:"執行紀錄 (SWu / IMS / SIP)",
     ph_epdg:"ePDG FQDN 覆寫（選填）", ph_sms_text:"簡訊內容 (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"傳送簡訊",
     sms_archive:"簡訊紀錄 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"清空",
     th_type:"類型", th_contact:"聯絡人", th_time:"時間", th_message:"內容", th_delete:"刪除", th_number:"號碼",
-    calls_title:"VoWiFi 通話 (5秒自動接聽 / 自動掛斷)", btn_dial:"撥打 (自動掛斷)", btn_hangup:"掛斷",
+    calls_title:"VoWiFi 通話", btn_dial:"撥打", btn_hangup:"掛斷",
+    ph_call_to:"號碼或 USSD 代碼", btn_ussd:"傳送 USSD", ph_ussd_reply:"USSD 回覆", btn_reply:"回覆", no_calls:"尚無通話紀錄。",
+    vm_title:"VoWiFi 語音信箱", vm_on:"啟用", vm_max:"最長 (秒)", vm_auto_hangup:"自動掛斷 (秒)", vm_manual:"0秒（手動）",
+    ph_vm_greet:"問候語文字（瀏覽器 TTS 預覽）", btn_vm_tts:"TTS 預覽", btn_vm_upload:"上傳音訊", btn_vm_default:"預設提示音",
+    th_sender:"來電", th_date:"日期", th_duration:"長度", vm_empty:"尚無語音留言。", btn_play:"播放", btn_download:"下載",
     tg_title:"Telegram 機器人路由 (API / QR)", tg_on:"啟用", tg_pair:"QR 配對", tg_test:"測試", btn_save:"儲存",
     ph_tg_token:"Bot Token (123456:ABC...)", ph_tg_chat:"Chat ID（掃碼自動填入）",
-    carriers_title:"電信商設定 (LittleFS)", btn_reload:"重新載入", btn_save_prof:"儲存設定",
+    carriers_title:"電信商設定 (LittleFS)", btn_reload:"重新載入", btn_save_prof:"儲存設定", btn_new_clear:"新增 / 清空",
+    ca_title:"ePDG CA 憑證（選填，DER/PEM）", btn_upload_ca:"上傳 CA (.crt/.pem/.der)", ca_empty:"尚未上傳自訂 CA 憑證。",
     ph_cp_name:"名稱", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"名稱", th_apn_port:"APN / 連接埠", th_flags:"旗標",
     apdu_title:"APDU 主控台 (ISO 7816-3 T=0)", btn_send_apdu:"傳送 APDU", apdu_ready:"就緒。",
     k_spec:"SGP.22 版本", k_iccid:"目前 ICCID", k_ims_dom:"IMS 網域", k_wifi_ip:"Wi-Fi IP", k_heap:"可用記憶體",
@@ -905,16 +1289,30 @@ const I18N = {
     k_ims:"IMS 註冊", k_msisdn:"門號", k_txrx:"傳送 / 接收", k_err:"最近錯誤"
   },
   fr: {
+    nav_sim:"SIM", nav_profiles:"Profils", nav_status:"État", nav_calls:"Appels", nav_sms:"SMS", nav_tg:"Bot Telegram", nav_carriers:"Opérateurs", nav_log:"Journal", nav_apdu:"Console APDU",
+    loading:"Chargement...", no_sms:"Aucun SMS enregistré.", no_profiles:"Aucun profil trouvé.", unnamed:"(Sans nom)",
+    enabled_badge:"ACTIF", disabled_badge:"INACTIF", btn_enable:"Activer", btn_disable:"Désactiver",
+    confirm_disable_prof:"Désactiver le profil actif ?", confirm_enable_prof:"Activer ce profil (réinitialise la carte) ?",
+    sip_imei_label:"IMEI SIP de l'appareil", ph_imei:"15 chiffres", btn_save_imei:"Enregistrer IMEI",
+    imei_read_err:"Impossible de lire l'IMEI SIP.", imei_save_err:"Impossible d'enregistrer l'IMEI SIP.",
     sim_status:"État eUICC & SIM active", btn_reset:"Réinit. USIM", btn_refresh:"Actualiser", profiles_title:"Profils installés",
     th_profile:"Profil / Opérateur", th_iccid:"ICCID", th_state:"État", th_actions:"Actions",
+    connection_title:"État VoWiFi", connection_error:"Impossible de lire l'état VoWiFi.",
+    clear_log:"Effacer le journal", clear_log_confirm:"Effacer tout le journal ?", clear_log_error:"Impossible d'effacer le journal.",
+    log_full:"Journal plein (32 KiB). Effacez-le pour reprendre.", log_error:"Impossible de lire le journal.",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Démarrer VoWiFi", btn_stop:"Arrêter", log_title:"Journal Console (SWu / IMS / SIP)",
     ph_epdg:"FQDN ePDG personnalisé (optionnel)", ph_sms_text:"Texte SMS (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Envoyer SMS",
     sms_archive:"Archive SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Tout effacer",
     th_type:"Type", th_contact:"Contact", th_time:"Heure", th_message:"Message", th_delete:"Supprimer", th_number:"Numéro",
-    calls_title:"Appels VoWiFi (rép. auto 5s / raccroché auto)", btn_dial:"Appeler (auto-BYE)", btn_hangup:"Raccrocher",
+    calls_title:"Appels VoWiFi", btn_dial:"Appeler", btn_hangup:"Raccrocher",
+    ph_call_to:"Numéro ou code USSD", btn_ussd:"Envoyer USSD", ph_ussd_reply:"Réponse USSD", btn_reply:"Répondre", no_calls:"Aucun appel enregistré.",
+    vm_title:"Messagerie VoWiFi", vm_on:"Active", vm_max:"Max (s)", vm_auto_hangup:"Raccrochage auto (s)", vm_manual:"0s (manuel)",
+    ph_vm_greet:"Texte d'accueil (aperçu TTS)", btn_vm_tts:"Aperçu TTS", btn_vm_upload:"Importer audio", btn_vm_default:"Bip par défaut",
+    th_sender:"Expéditeur", th_date:"Date", th_duration:"Durée", vm_empty:"Aucun message vocal.", btn_play:"Écouter", btn_download:"Télécharger",
     tg_title:"Routage Bot Telegram (API / QR)", tg_on:"Actif", tg_pair:"Associer QR", tg_test:"Test", btn_save:"Enregistrer",
     ph_tg_token:"Token Bot (123456:ABC...)", ph_tg_chat:"Chat ID (auto depuis QR)",
-    carriers_title:"Profils opérateur (LittleFS)", btn_reload:"Recharger", btn_save_prof:"Enregistrer",
+    carriers_title:"Profils opérateur (LittleFS)", btn_reload:"Recharger", btn_save_prof:"Enregistrer", btn_new_clear:"Nouveau / Vider",
+    ca_title:"Certificat CA ePDG (optionnel, DER/PEM)", btn_upload_ca:"Importer CA (.crt/.pem/.der)", ca_empty:"Aucune CA personnalisée.",
     ph_cp_name:"Nom", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Nom", th_apn_port:"APN / Port", th_flags:"Drapeaux",
     apdu_title:"Console APDU (ISO 7816-3 T=0)", btn_send_apdu:"Envoyer APDU", apdu_ready:"Prêt.",
     k_spec:"Spec SGP.22", k_iccid:"ICCID actif", k_ims_dom:"Domaine IMS", k_wifi_ip:"IP Wi-Fi", k_heap:"Mémoire libre",
@@ -922,16 +1320,30 @@ const I18N = {
     k_ims:"Enreg. IMS", k_msisdn:"Numéro SIM", k_txrx:"TX / RX", k_err:"Dernière erreur"
   },
   de: {
+    nav_sim:"SIM", nav_profiles:"Profile", nav_status:"Status", nav_calls:"Anrufe", nav_sms:"SMS", nav_tg:"Telegram-Bot", nav_carriers:"Betreiber", nav_log:"Protokoll", nav_apdu:"APDU-Konsole",
+    loading:"Laden...", no_sms:"Keine SMS gespeichert.", no_profiles:"Keine Profile gefunden.", unnamed:"(Unbenannt)",
+    enabled_badge:"AKTIV", disabled_badge:"INAKTIV", btn_enable:"Aktivieren", btn_disable:"Deaktivieren",
+    confirm_disable_prof:"Aktives Profil deaktivieren?", confirm_enable_prof:"Dieses Profil aktivieren (Karte zurücksetzen)?",
+    sip_imei_label:"Geräte-SIP-IMEI", ph_imei:"15 Ziffern", btn_save_imei:"IMEI speichern",
+    imei_read_err:"SIP-IMEI konnte nicht gelesen werden.", imei_save_err:"SIP-IMEI konnte nicht gespeichert werden.",
     sim_status:"eUICC & aktive SIM", btn_reset:"USIM zurücksetzen", btn_refresh:"Aktualisieren", profiles_title:"Installierte Profile",
     th_profile:"Profil / Anbieter", th_iccid:"ICCID", th_state:"Status", th_actions:"Aktionen",
+    connection_title:"VoWiFi-Status", connection_error:"VoWiFi-Status konnte nicht geladen werden.",
+    clear_log:"Protokoll löschen", clear_log_confirm:"Gesamtes Protokoll löschen?", clear_log_error:"Protokoll konnte nicht gelöscht werden.",
+    log_full:"Protokoll voll (32 KiB). Löschen zum Fortfahren.", log_error:"Protokoll konnte nicht geladen werden.",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"VoWiFi starten", btn_stop:"Stoppen", log_title:"Konsolenprotokoll (SWu / IMS / SIP)",
     ph_epdg:"ePDG-FQDN überschreiben (optional)", ph_sms_text:"SMS-Text (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"SMS senden",
     sms_archive:"SMS-Archiv (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Alle löschen",
     th_type:"Typ", th_contact:"Kontakt", th_time:"Zeit", th_message:"Nachricht", th_delete:"Löschen", th_number:"Nummer",
-    calls_title:"VoWiFi-Anrufe (Auto-Antwort 5s / Auto-BYE)", btn_dial:"Anrufen (Auto-BYE)", btn_hangup:"Auflegen",
+    calls_title:"VoWiFi-Anrufe", btn_dial:"Anrufen", btn_hangup:"Auflegen",
+    ph_call_to:"Nummer oder USSD-Code", btn_ussd:"USSD senden", ph_ussd_reply:"USSD-Antwort", btn_reply:"Antworten", no_calls:"Keine Anrufe gespeichert.",
+    vm_title:"VoWiFi-Mailbox", vm_on:"Aktiv", vm_max:"Max (s)", vm_auto_hangup:"Auto-Auflegen (s)", vm_manual:"0s (manuell)",
+    ph_vm_greet:"Ansagetext (Browser-TTS)", btn_vm_tts:"TTS-Vorschau", btn_vm_upload:"Audio laden", btn_vm_default:"Standardton",
+    th_sender:"Absender", th_date:"Datum", th_duration:"Dauer", vm_empty:"Keine Sprachnachrichten.", btn_play:"Anhören", btn_download:"Download",
     tg_title:"Telegram-Bot-Routing (API / QR)", tg_on:"Aktiv", tg_pair:"Per QR koppeln", tg_test:"Test", btn_save:"Speichern",
     ph_tg_token:"Bot-Token (123456:ABC...)", ph_tg_chat:"Chat-ID (auto per QR)",
-    carriers_title:"Netzbetreiberprofile (LittleFS)", btn_reload:"Neu laden", btn_save_prof:"Profil speichern",
+    carriers_title:"Netzbetreiberprofile (LittleFS)", btn_reload:"Neu laden", btn_save_prof:"Profil speichern", btn_new_clear:"Neu / Leeren",
+    ca_title:"ePDG CA-Zertifikat (optional, DER/PEM)", btn_upload_ca:"CA hochladen (.crt/.pem/.der)", ca_empty:"Keine eigene CA hochgeladen.",
     ph_cp_name:"Name", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Name", th_apn_port:"APN / Port", th_flags:"Flags",
     apdu_title:"APDU-Konsole (ISO 7816-3 T=0)", btn_send_apdu:"APDU senden", apdu_ready:"Bereit.",
     k_spec:"SGP.22-Spec", k_iccid:"Aktive ICCID", k_ims_dom:"IMS-Domain", k_wifi_ip:"WLAN-IP", k_heap:"Freier Heap",
@@ -939,16 +1351,30 @@ const I18N = {
     k_ims:"IMS-Reg.", k_msisdn:"SIM-Nummer", k_txrx:"TX / RX", k_err:"Letzter Fehler"
   },
   ja: {
+    nav_sim:"SIM", nav_profiles:"プロファイル", nav_status:"状態", nav_calls:"通話", nav_sms:"SMS", nav_tg:"Telegram Bot", nav_carriers:"キャリア設定", nav_log:"ログ", nav_apdu:"APDU コンソール",
+    loading:"読み込み中...", no_sms:"保存された SMS はありません。", no_profiles:"プロファイルが見つかりません。", unnamed:"（名称未設定）",
+    enabled_badge:"有効", disabled_badge:"無効", btn_enable:"有効化", btn_disable:"無効化",
+    confirm_disable_prof:"有効なプロファイルを無効にしますか？", confirm_enable_prof:"このプロファイルを有効にしますか（カードリセット）？",
+    sip_imei_label:"デバイス SIP IMEI", ph_imei:"15 桁", btn_save_imei:"IMEI を保存",
+    imei_read_err:"SIP IMEI を読み取れません。", imei_save_err:"SIP IMEI を保存できません。",
     sim_status:"eUICC・SIM 状態", btn_reset:"USIM リセット", btn_refresh:"更新", profiles_title:"プロファイル一覧",
     th_profile:"プロファイル / キャリア", th_iccid:"ICCID", th_state:"状態", th_actions:"操作",
+    connection_title:"VoWiFi 状態", connection_error:"VoWiFi 状態を取得できません。",
+    clear_log:"ログ削除", clear_log_confirm:"ログをすべて削除しますか？", clear_log_error:"ログを削除できません。",
+    log_full:"ログ容量上限 (32 KiB)。削除して再開してください。", log_error:"ログを読み込めません。",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"VoWiFi 開始", btn_stop:"停止", log_title:"コンソールログ (SWu / IMS / SIP)",
     ph_epdg:"ePDG FQDN 指定（任意）", ph_sms_text:"SMS 本文 (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"SMS 送信",
     sms_archive:"SMS 保存履歴 (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"全削除",
     th_type:"種別", th_contact:"宛先", th_time:"時刻", th_message:"本文", th_delete:"削除", th_number:"番号",
-    calls_title:"VoWiFi 通話 (5秒自動応答 / 自動切断)", btn_dial:"発信 (自動切断)", btn_hangup:"切断",
+    calls_title:"VoWiFi 通話", btn_dial:"発信", btn_hangup:"切断",
+    ph_call_to:"番号または USSD コード", btn_ussd:"USSD 送信", ph_ussd_reply:"USSD 返信", btn_reply:"返信", no_calls:"通話履歴はありません。",
+    vm_title:"VoWiFi 留守番電話", vm_on:"有効", vm_max:"最大 (秒)", vm_auto_hangup:"自動切断 (秒)", vm_manual:"0秒（手動）",
+    ph_vm_greet:"応答メッセージ（ブラウザ TTS）", btn_vm_tts:"TTS 試聴", btn_vm_upload:"音声読込", btn_vm_default:"標準トーン",
+    th_sender:"発信者", th_date:"日時", th_duration:"時間", vm_empty:"録音はありません。", btn_play:"再生", btn_download:"保存",
     tg_title:"Telegram Bot ルーティング (API / QR)", tg_on:"有効", tg_pair:"QR ペアリング", tg_test:"テスト", btn_save:"保存",
     ph_tg_token:"Bot トークン (123456:ABC...)", ph_tg_chat:"Chat ID（QRで自動取得）",
-    carriers_title:"キャリア設定 (LittleFS)", btn_reload:"再読込", btn_save_prof:"設定を保存",
+    carriers_title:"キャリア設定 (LittleFS)", btn_reload:"再読込", btn_save_prof:"設定を保存", btn_new_clear:"新規 / クリア",
+    ca_title:"ePDG CA 証明書（任意・DER/PEM）", btn_upload_ca:"CA アップロード (.crt/.pem/.der)", ca_empty:"カスタム CA は未登録です。",
     ph_cp_name:"名前", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"名前", th_apn_port:"APN / ポート", th_flags:"フラグ",
     apdu_title:"APDU コンソール (ISO 7816-3 T=0)", btn_send_apdu:"APDU 送信", apdu_ready:"待機中。",
     k_spec:"SGP.22 仕様", k_iccid:"有効 ICCID", k_ims_dom:"IMS ドメイン", k_wifi_ip:"Wi-Fi IP", k_heap:"空きヒープ",
@@ -956,16 +1382,30 @@ const I18N = {
     k_ims:"IMS 登録", k_msisdn:"SIM 番号", k_txrx:"送信 / 受信", k_err:"最新エラー"
   },
   es: {
+    nav_sim:"SIM", nav_profiles:"Perfiles", nav_status:"Estado", nav_calls:"Llamadas", nav_sms:"SMS", nav_tg:"Bot Telegram", nav_carriers:"Operadores", nav_log:"Registro", nav_apdu:"Consola APDU",
+    loading:"Cargando...", no_sms:"No hay SMS guardados.", no_profiles:"No se encontraron perfiles.", unnamed:"(Sin nombre)",
+    enabled_badge:"ACTIVO", disabled_badge:"INACTIVO", btn_enable:"Activar", btn_disable:"Desactivar",
+    confirm_disable_prof:"¿Desactivar el perfil activo?", confirm_enable_prof:"¿Activar este perfil (reinicia la tarjeta)?",
+    sip_imei_label:"IMEI SIP del dispositivo", ph_imei:"15 dígitos", btn_save_imei:"Guardar IMEI",
+    imei_read_err:"No se pudo leer el IMEI SIP.", imei_save_err:"No se pudo guardar el IMEI SIP.",
     sim_status:"Estado eUICC y SIM activa", btn_reset:"Reiniciar USIM", btn_refresh:"Actualizar", profiles_title:"Perfiles instalados",
     th_profile:"Perfil / Operador", th_iccid:"ICCID", th_state:"Estado", th_actions:"Acciones",
+    connection_title:"Estado VoWiFi", connection_error:"No se pudo leer el estado VoWiFi.",
+    clear_log:"Borrar registro", clear_log_confirm:"¿Borrar todo el registro?", clear_log_error:"No se pudo borrar el registro.",
+    log_full:"Registro lleno (32 KiB). Bórralo para continuar.", log_error:"No se pudo cargar el registro.",
     sms_title:"VoWiFi / SMS over IP", btn_start_vw:"Iniciar VoWiFi", btn_stop:"Detener", log_title:"Registro Consola (SWu / IMS / SIP)",
     ph_epdg:"FQDN ePDG personalizado (opcional)", ph_sms_text:"Texto SMS (GSM-7 / UCS-2 / Emoji)", btn_send_sms:"Enviar SMS",
     sms_archive:"Archivo SMS (LittleFS)", btn_csv:"CSV", btn_excel:"Excel", btn_clear:"Borrar todo",
     th_type:"Tipo", th_contact:"Contacto", th_time:"Hora", th_message:"Mensaje", th_delete:"Eliminar", th_number:"Número",
-    calls_title:"Llamadas VoWiFi (resp. auto 5s / colgar auto)", btn_dial:"Llamar (auto-BYE)", btn_hangup:"Colgar",
+    calls_title:"Llamadas VoWiFi", btn_dial:"Llamar", btn_hangup:"Colgar",
+    ph_call_to:"Número o código USSD", btn_ussd:"Enviar USSD", ph_ussd_reply:"Respuesta USSD", btn_reply:"Responder", no_calls:"No hay llamadas registradas.",
+    vm_title:"Buzón VoWiFi", vm_on:"Activo", vm_max:"Máx (s)", vm_auto_hangup:"Colgar auto (s)", vm_manual:"0s (manual)",
+    ph_vm_greet:"Texto saludo (vista previa TTS)", btn_vm_tts:"Vista TTS", btn_vm_upload:"Subir audio", btn_vm_default:"Tono por defecto",
+    th_sender:"Remitente", th_date:"Fecha", th_duration:"Duración", vm_empty:"No hay mensajes de voz.", btn_play:"Escuchar", btn_download:"Descargar",
     tg_title:"Enrutamiento Bot Telegram (API / QR)", tg_on:"Activo", tg_pair:"Vincular QR", tg_test:"Test", btn_save:"Guardar",
     ph_tg_token:"Token Bot (123456:ABC...)", ph_tg_chat:"Chat ID (auto por QR)",
-    carriers_title:"Perfiles de operador (LittleFS)", btn_reload:"Recargar", btn_save_prof:"Guardar perfil",
+    carriers_title:"Perfiles de operador (LittleFS)", btn_reload:"Recargar", btn_save_prof:"Guardar perfil", btn_new_clear:"Nuevo / Limpiar",
+    ca_title:"Certificado CA ePDG (opcional, DER/PEM)", btn_upload_ca:"Subir CA (.crt/.pem/.der)", ca_empty:"Sin CA personalizada.",
     ph_cp_name:"Nombre", ph_cp_apn:"APN (ims)", th_plmn:"PLMN", th_name:"Nombre", th_apn_port:"APN / Puerto", th_flags:"Banderas",
     apdu_title:"Consola APDU (ISO 7816-3 T=0)", btn_send_apdu:"Enviar APDU", apdu_ready:"Listo.",
     k_spec:"Spec SGP.22", k_iccid:"ICCID activo", k_ims_dom:"Dominio IMS", k_wifi_ip:"IP Wi-Fi", k_heap:"Heap libre",
@@ -1037,7 +1477,7 @@ async function testTg() {
   await loadTg();
 }
 async function refreshAll() {
-  await Promise.allSettled([loadStatus(), loadSms(), loadCalls(), loadVm(), loadCarriers(), loadTg()]);
+  await Promise.allSettled([loadStatus(), loadSms(), loadCalls(), loadVm(), loadCarriers(), loadCaCerts(), loadTg()]);
 }
 setLang(localStorage.getItem('lang') || 'it');
 showPage(localStorage.getItem('activePanel') || 'status');
@@ -1046,6 +1486,7 @@ setInterval(() => {
   const page = document.querySelector('.page-view.active')?.id;
   if (page === 'page-sms') loadSms();
   if (page === 'page-calls') { loadCalls(); loadVm(); }
+  if (page === 'page-carriers') loadCaCerts();
   if (page === 'page-vowifi') loadConnection();
   if (page === 'page-logs') loadConnectionLog();
 }, 3000);
@@ -1104,6 +1545,8 @@ size_t WebUiServer::parseHex(const String &s, uint8_t *out, size_t maxLen) {
 
 extern bool appDialCall(const char *to);
 extern bool appHangupCall();
+extern bool appSendDtmf(char digit);
+extern void appScheduleReboot(uint32_t delayMs);
 extern String appGetCallsJson();
 extern bool appSetVowifi(bool enable, const char *epdg, uint16_t port);
 extern bool appSendUssd(const String &value, bool reply);
@@ -1145,6 +1588,10 @@ void WebUiServer::begin(uint16_t port) {
         _server.setContentLength(strlen(history));
         _server.send(200, "text/plain; charset=utf-8", "");
         _server.sendContent(history, strlen(history));
+    });
+    _server.on("/api/system/reboot", HTTP_POST, [this]() {
+        appScheduleReboot(600);
+        _server.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
     });
     _server.on("/api/log/clear", HTTP_POST, [this]() {
         _swu.clearDiagHistory();
@@ -1227,6 +1674,101 @@ void WebUiServer::begin(uint16_t port) {
     _server.on("/api/carriers", HTTP_GET, [this]() { handleApiCarriers(); });
     _server.on("/api/carriers/save", HTTP_POST, [this]() { handleApiCarriersSave(); });
     _server.on("/api/carriers/delete", HTTP_POST, [this]() { handleApiCarriersDelete(); });
+    _server.on("/api/carriers/ca", HTTP_GET, [this]() {
+        String out = "{\"certs\":[";
+        bool first = true;
+        if (LittleFS.exists("/certs")) {
+            File dir = LittleFS.open("/certs");
+            if (dir && dir.isDirectory()) {
+                File f = dir.openNextFile();
+                while (f) {
+                    String name = String(f.name());
+                    int slash = name.lastIndexOf('/');
+                    if (slash >= 0) name = name.substring(slash + 1);
+                    if (name.endsWith(".der")) {
+                        String stem = name.substring(0, name.length() - 4);
+                        int dash = stem.indexOf('-');
+                        if (dash > 0) {
+                            String mcc = stem.substring(0, dash);
+                            String mnc = stem.substring(dash + 1);
+                            if (!first) out += ",";
+                            first = false;
+                            out += "{\"mcc\":\"" + jsonEscape(mcc.c_str()) +
+                                   "\",\"mnc\":\"" + jsonEscape(mnc.c_str()) +
+                                   "\",\"bytes\":" + String(static_cast<unsigned long>(f.size())) + "}";
+                        }
+                    }
+                    f.close();
+                    f = dir.openNextFile();
+                }
+            }
+            if (dir) dir.close();
+        }
+        out += "]}";
+        _server.send(200, "application/json", out);
+    });
+    _server.on("/api/carriers/ca", HTTP_DELETE, [this]() {
+        String mcc = _server.arg("mcc"); mcc.trim();
+        String mnc = _server.arg("mnc"); mnc.trim();
+        if (mnc.length() == 1) mnc = "0" + mnc;
+        String path = "/certs/" + mcc + "-" + mnc + ".der";
+        bool ok = (mcc.length() == 3 && (mnc.length() == 2 || mnc.length() == 3) && LittleFS.exists(path))
+            ? LittleFS.remove(path) : false;
+        _server.send(ok ? 200 : 404, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+    });
+    _server.on("/api/carriers/ca", HTTP_POST,
+        [this]() {
+            bool ok = false;
+            String err = "Certificato non valido (max 4096 B DER/PEM)";
+            String mcc = _server.arg("mcc"); mcc.trim();
+            String mnc = _server.arg("mnc"); mnc.trim();
+            if (mnc.length() == 1) mnc = "0" + mnc;
+            if (mcc.length() != 3 || (mnc.length() != 2 && mnc.length() != 3)) {
+                err = "MCC (3 cifre) o MNC (2-3 cifre) non valido";
+            } else if (g_caUpLen > 32 && g_caUpLen < 4096) {
+                mbedtls_x509_crt crt;
+                mbedtls_x509_crt_init(&crt);
+                int rc = -1;
+                if (g_caUpBuf[0] == 0x30) {
+                    rc = mbedtls_x509_crt_parse_der(&crt, g_caUpBuf, g_caUpLen);
+                } else {
+                    g_caUpBuf[g_caUpLen] = '\0';
+                    rc = mbedtls_x509_crt_parse(&crt, g_caUpBuf, g_caUpLen + 1);
+                }
+                mbedtls_x509_crt_free(&crt);
+                if (rc == 0) {
+                    if (!LittleFS.exists("/certs")) LittleFS.mkdir("/certs");
+                    String path = "/certs/" + mcc + "-" + mnc + ".der";
+                    File f = LittleFS.open(path, "w");
+                    if (f) {
+                        size_t w = f.write(g_caUpBuf, g_caUpLen);
+                        f.close();
+                        ok = (w == g_caUpLen);
+                    } else {
+                        err = "Errore scrittura LittleFS";
+                    }
+                } else {
+                    err = "Parsing X.509 fallito";
+                }
+            }
+            g_caUpLen = 0;
+            String json = String("{\"ok\":") + (ok ? "true" : "false") +
+                          (ok ? "}" : (",\"error\":\"" + jsonEscape(err.c_str()) + "\"}"));
+            _server.send(ok ? 200 : 400, "application/json", json);
+        },
+        [this]() {
+            HTTPUpload &up = _server.upload();
+            if (up.status == UPLOAD_FILE_START) {
+                g_caUpLen = 0;
+            } else if (up.status == UPLOAD_FILE_WRITE) {
+                if (g_caUpLen + up.currentSize < 4096) {
+                    memcpy(g_caUpBuf + g_caUpLen, up.buf, up.currentSize);
+                    g_caUpLen += up.currentSize;
+                } else {
+                    g_caUpLen = 0;
+                }
+            }
+        });
     _server.on("/api/calls", HTTP_GET, [this]() {
         String json = appGetCallsJson();
         json.remove(json.length() - 1);
@@ -1256,6 +1798,15 @@ void WebUiServer::begin(uint16_t port) {
     _server.on("/api/calls/hangup", HTTP_POST, [this]() {
         bool ok = appHangupCall();
         _server.send(200, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":true,\"note\":\"No active call\"}");
+    });
+    _server.on("/api/calls/dtmf", HTTP_POST, [this]() {
+        String d = _server.arg("digit");
+        if (d.length() != 1) {
+            _server.send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid digit\"}");
+            return;
+        }
+        bool ok = appSendDtmf(d[0]);
+        _server.send(ok ? 200 : 409, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"No active call\"}");
     });
     _server.on("/api/vm", HTTP_GET, [this]() {
         _server.send(200, "application/json", appVoicemail().toJson());

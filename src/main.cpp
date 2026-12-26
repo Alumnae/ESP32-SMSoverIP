@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "audio_ws.h"
 #include "carrier_profiles.h"
 #include "config.h"
 #include "euicc_lpa.h"
@@ -28,6 +29,13 @@ static SwuIkeClient g_swu(g_sim);
 static GmIpsecSa g_gm;
 static ImsSipClient g_ims;
 static SmsStore g_smsStore;
+static AudioWsServer g_audioWs;
+static uint8_t g_watchdogRestarts = 0;
+static uint32_t g_rebootAtMs = 0;
+
+void appScheduleReboot(uint32_t delayMs = 600) {
+    g_rebootAtMs = millis() + delayMs;
+}
 static CarrierProfileManager g_carriers;
 static TelegramBot g_tg;
 static VoicemailManager g_vm;
@@ -39,6 +47,7 @@ static char g_cmdBuf[256];
 static size_t g_cmdLen = 0;
 static bool g_sipRegSent = false;
 static uint32_t g_registerStarted = 0;
+static uint32_t g_lastRegRefreshMs = 0;
 static uint32_t g_lastTunnelAttempt = 0;
 static String g_epdgOverride;
 static uint16_t g_portOverride = 0;
@@ -50,13 +59,18 @@ static bool sendSipUdp(const uint8_t *payload, size_t len);
 bool appSendSipPayload(const uint8_t *payload, size_t len) { return sendSipUdp(payload, len); }
 bool appSetVowifi(bool enable, const char *epdg, uint16_t port);
 
+static bool sendSipAuto(const uint8_t *payload, size_t len);
 bool appSendUssd(const String &value, bool reply) {
     if (!g_ims.isRegistered() || g_swu.state() != SwuState::TUNNEL_UP) return false;
-    if (reply) return g_ussd.reply(value, sendSipUdp);
+    const bool useTcp = (g_gm.active && g_gm.tcpClient && g_gm.tcpState == 2);
+    if (reply) return g_ussd.reply(value, useTcp ? sendSipAuto : sendSipUdp);
     const String ip = g_swu.innerIp().toString();
-    return g_ussd.start(value, g_id.imsi, g_id.imsDomain, ip.c_str(),
-                        g_gm.active ? g_gm.uePortS : 5060,
-                        g_ims.serviceRoute(), g_ims.securityVerify(), sendSipUdp);
+    bool ok = g_ussd.start(value, g_id.imsi, g_id.imsDomain, ip.c_str(),
+                           g_gm.active ? g_gm.uePortS : 5060,
+                           g_ims.serviceRoute(), g_ims.securityVerify(),
+                           useTcp ? sendSipAuto : sendSipUdp, useTcp);
+    g_swu.appendDiag(ok ? (useTcp ? "USSD TX INVITE/TCP" : "USSD TX INVITE/UDP") : "USSD TX fail");
+    return ok;
 }
 const char *appUssdState() { return g_ussd.state(); }
 const String &appUssdText() { return g_ussd.text(); }
@@ -74,6 +88,7 @@ struct ActiveCall {
     char fromTag[16] = {0};
     uint32_t inviteCseq = 0;
     uint32_t hangupAtMs = 0;
+    uint32_t connectedAtMs = 0;
 };
 
 struct CallLogEntry {
@@ -123,6 +138,7 @@ static void recordCall(bool outgoing, const char *peer, const char *status) {
 }
 
 static void finishVmAndNotify() {
+    g_audioWs.flush();
     if (g_vm.isActive()) {
         char vd0[180];
         snprintf(vd0, sizeof(vd0), "VM stats tx=%lu rx=%lu dec=%lu | %s",
@@ -149,14 +165,16 @@ bool appHangupCall() {
         return false;
     }
     static char byeBuf[896];
+    const bool useTcp = (g_gm.active && g_gm.tcpClient && g_gm.tcpState == 2);
     String innerStr = g_swu.innerIp().toString();
     size_t n = g_ims.buildBye(g_id, innerStr.c_str(), g_call.reqUri,
                               g_call.toHdr, g_call.fromHdr, g_call.callId,
-                              byeBuf, sizeof(byeBuf));
+                              byeBuf, sizeof(byeBuf), useTcp);
     bool ok = false;
     if (n > 0) {
-        ok = sendSipUdp(reinterpret_cast<const uint8_t *>(byeBuf), n);
-        if (ok) g_swu.appendDiag("CALL TX BYE");
+        ok = useTcp ? sendSipAuto(reinterpret_cast<const uint8_t *>(byeBuf), n)
+                    : sendSipUdp(reinterpret_cast<const uint8_t *>(byeBuf), n);
+        if (ok) g_swu.appendDiag(useTcp ? "CALL TX BYE/TCP" : "CALL TX BYE");
     }
     g_call = ActiveCall{};
     return ok;
@@ -169,18 +187,20 @@ bool appDialCall(const char *to) {
         g_swu.appendDiag(d);
         return false;
     }
-    static char invBuf[1440];
+    static char invBuf[1600];
+    const bool useTcp = (g_gm.active && g_gm.tcpClient && g_gm.tcpState == 2);
     String innerStr = g_swu.innerIp().toString();
     char callId[80] = {0};
     uint32_t fromTag = 0;
     uint32_t cseq = 0;
     size_t n = g_ims.buildInvite(g_id, innerStr.c_str(), to, callId, sizeof(callId),
-                                 fromTag, cseq, invBuf, sizeof(invBuf));
+                                 fromTag, cseq, invBuf, sizeof(invBuf), useTcp);
     if (n == 0) {
         g_swu.appendDiag("CALL fail: buildInvite=0");
         return false;
     }
-    if (!sendSipUdp(reinterpret_cast<const uint8_t *>(invBuf), n)) {
+    if (!(useTcp ? sendSipAuto(reinterpret_cast<const uint8_t *>(invBuf), n)
+                 : sendSipUdp(reinterpret_cast<const uint8_t *>(invBuf), n))) {
         char d[48];
         snprintf(d, sizeof(d), "CALL fail: send n=%u", static_cast<unsigned>(n));
         g_swu.appendDiag(d);
@@ -196,16 +216,30 @@ bool appDialCall(const char *to) {
              g_id.imsi, g_id.imsDomain, g_call.fromTag);
     g_call.inviteCseq = cseq;
     recordCall(true, to, "calling");
-    char d[48];
-    snprintf(d, sizeof(d), "CALL TX INVITE n=%u", static_cast<unsigned>(n));
+    char d[56];
+    snprintf(d, sizeof(d), "CALL TX INVITE%s n=%u", useTcp ? "/TCP" : "", static_cast<unsigned>(n));
     g_swu.appendDiag(d);
     return true;
+}
+
+bool appSendDtmf(char digit) {
+    bool ok = g_vm.queueDtmf(digit);
+    if (ok) {
+        char d[32];
+        snprintf(d, sizeof(d), "DTMF TX: %c", digit);
+        g_swu.appendDiag(d);
+    }
+    return ok;
 }
 
 String appGetCallsJson() {
     const char *st = (g_call.state == CallState::IN_ANSWERED) ? "IN_ANSWERED"
                    : (g_call.state == CallState::OUT_CALLING) ? "OUT_CALLING" : "IDLE";
-    String out = "{\"state\":\"" + String(st) + "\",\"peer\":\"" + String(g_call.peer) + "\",\"calls\":[";
+    const bool connected = (g_call.state != CallState::NONE && g_call.connectedAtMs != 0);
+    const uint32_t elapsedSec = connected ? ((millis() - g_call.connectedAtMs) / 1000UL) : 0UL;
+    String out = "{\"state\":\"" + String(st) + "\",\"peer\":\"" + String(g_call.peer) +
+                 "\",\"connected\":" + String(connected ? "true" : "false") +
+                 ",\"elapsedSec\":" + String(elapsedSec) + ",\"calls\":[";
     for (size_t i = 0; i < g_callLogCount; ++i) {
         if (i > 0) out += ",";
         const CallLogEntry &e = g_callLog[i];
@@ -220,6 +254,15 @@ String appGetCallsJson() {
 
 static void sendInitialSipRegister() {
     if (g_swu.state() != SwuState::TUNNEL_UP || g_swu.pcscfIp() == IPAddress(0, 0, 0, 0)) return;
+    // TIM Italy requires sec-agree on REGISTER (avoids initial 421 Extension Required round-trip).
+    const bool isTim = (strcmp(g_id.mcc, "222") == 0 && (strcmp(g_id.mnc, "01") == 0 || strcmp(g_id.mnc, "001") == 0));
+    if (isTim && !g_ims.useSecAgree()) {
+        g_gm.reset();
+        g_gm.ueSpiC = 100000UL + (esp_random() % 899990UL);
+        g_gm.ueSpiS = g_gm.ueSpiC + 1;
+        g_ims.setGmClientParams(g_gm.ueSpiC, g_gm.ueSpiS, g_gm.uePortC, g_gm.uePortS);
+        g_ims.setUseSecAgree(true);
+    }
     static char sipBuf[1400];
     String innerStr = g_swu.innerIp().toString();
     size_t n = g_ims.buildRegister(g_id, innerStr.c_str(), nullptr, nullptr, nullptr, nullptr, 0,
@@ -250,8 +293,11 @@ static bool gmTcpSend(uint8_t flags, const uint8_t *data, size_t dataLen, bool m
     const size_t hdr = mss ? 24 : 20;
     if (hdr + dataLen > sizeof(seg)) return false;
     memset(seg, 0, hdr);
-    seg[0] = g_gm.uePortS >> 8; seg[1] = g_gm.uePortS & 0xFF;
-    seg[2] = g_gm.tcpPeerPort >> 8; seg[3] = g_gm.tcpPeerPort & 0xFF;
+    const uint16_t srcPort = g_gm.tcpClient ? g_gm.uePortC : g_gm.uePortS;
+    const uint16_t dstPort = g_gm.tcpClient ? g_gm.pcscfPortS : g_gm.tcpPeerPort;
+    const uint32_t dstSpi = g_gm.tcpClient ? g_gm.pcscfSpiS : g_gm.pcscfSpiC;
+    seg[0] = srcPort >> 8; seg[1] = srcPort & 0xFF;
+    seg[2] = dstPort >> 8; seg[3] = dstPort & 0xFF;
     for (int i = 0; i < 4; ++i) {
         seg[4 + i] = static_cast<uint8_t>(g_gm.tcpSeq >> (24 - 8 * i));
         seg[8 + i] = static_cast<uint8_t>(g_gm.tcpAck >> (24 - 8 * i));
@@ -259,14 +305,14 @@ static bool gmTcpSend(uint8_t flags, const uint8_t *data, size_t dataLen, bool m
     seg[12] = static_cast<uint8_t>((hdr / 4) << 4);
     seg[13] = flags;
     seg[14] = 0x20; seg[15] = 0x00; // window 8192
-    if (mss) { seg[20] = 2; seg[21] = 4; seg[22] = 0x04; seg[23] = 0xB0; } // MSS 1200
+    if (mss) { seg[20] = 2; seg[21] = 4; seg[22] = 0x03; seg[23] = 0xE8; } // MSS 1000
     if (dataLen) memcpy(seg + hdr, data, dataLen);
     IPAddress s = g_swu.innerIp(), d = g_swu.pcscfIp();
     uint8_t s4[4] = {s[0], s[1], s[2], s[3]}, d4[4] = {d[0], d[1], d[2], d[3]};
     uint16_t cs = gmCsum(s4, d4, 6, seg, hdr + dataLen);
     seg[16] = cs >> 8; seg[17] = cs & 0xFF;
     static uint8_t ipBuf[1500];
-    size_t n = g_gm.wrapL4(s, d, 6, g_gm.pcscfSpiC, seg, hdr + dataLen, ipBuf, sizeof(ipBuf));
+    size_t n = g_gm.wrapL4(s, d, 6, dstSpi, seg, hdr + dataLen, ipBuf, sizeof(ipBuf));
     if (n == 0) return false;
     return g_swu.sendEspInnerPacket(ipBuf, n);
 }
@@ -285,10 +331,36 @@ static bool gmTcpSendData(const uint8_t *payload, size_t len) {
 // A TCP segment can contain several SIP messages or only part of one.
 static char g_sipTcpBuffer[4096];
 static size_t g_sipTcpLength = 0;
+static uint8_t g_pendingTcpSip[2048];
+static size_t g_pendingTcpSipLen = 0;
 
 static void resetSipTcp() {
     g_sipTcpLength = 0;
     g_gm.tcpState = 0;
+    g_gm.tcpClient = 0;
+    g_pendingTcpSipLen = 0;
+}
+
+static bool gmTcpOpenAndSend(const uint8_t *payload, size_t len) {
+    if (!g_gm.active || !payload || len == 0 || len > sizeof(g_pendingTcpSip)) return false;
+    if (g_gm.tcpClient && g_gm.tcpState == 2) {
+        return gmTcpSendData(payload, len);
+    }
+    g_sipTcpLength = 0;
+    g_gm.tcpClient = 1;
+    g_gm.tcpPeerPort = g_gm.pcscfPortS;
+    g_gm.tcpSeq = esp_random();
+    g_gm.tcpAck = 0;
+    memcpy(g_pendingTcpSip, payload, len);
+    g_pendingTcpSipLen = len;
+    if (!gmTcpSend(0x02, nullptr, 0, true)) {
+        resetSipTcp();
+        return false;
+    }
+    ++g_gm.tcpSeq;
+    g_gm.tcpState = 3; // SYN_SENT
+    g_swu.appendDiag("GM TCP SYN -> P-CSCF");
+    return true;
 }
 
 static bool gmTcpInput(const uint8_t *s, size_t n) {
@@ -299,10 +371,27 @@ static bool gmTcpInput(const uint8_t *s, size_t n) {
                          (static_cast<uint32_t>(s[6]) << 8) | s[7];
     size_t off = static_cast<size_t>(s[12] >> 4) * 4;
     const uint8_t flags = s[13];
-    if (off < 20 || off > n || dport != g_gm.uePortS) return false;
+    const bool portOk = (dport == g_gm.uePortS) || (g_gm.tcpClient && dport == g_gm.uePortC);
+    if (off < 20 || off > n || !portOk) return false;
+
+    if (g_gm.tcpClient && g_gm.tcpState == 3 && (flags & 0x12) == 0x12) {
+        g_gm.tcpAck = seq + 1;
+        g_gm.tcpState = 2;
+        gmTcpSend(0x10, nullptr, 0, false);
+        g_swu.appendDiag("GM TCP ESTAB");
+        if (g_pendingTcpSipLen > 0) {
+            bool ok = gmTcpSendData(g_pendingTcpSip, g_pendingTcpSipLen);
+            char td[64];
+            snprintf(td, sizeof(td), "GM TCP TX(%uB) ok=%d", static_cast<unsigned>(g_pendingTcpSipLen), ok ? 1 : 0);
+            g_swu.appendDiag(td);
+            g_pendingTcpSipLen = 0;
+        }
+        return false;
+    }
 
     if ((flags & 0x02) && !(flags & 0x10)) {
         resetSipTcp();
+        g_gm.tcpClient = 0;
         g_gm.tcpPeerPort = sport;
         g_gm.tcpAck = seq + 1;
         g_gm.tcpSeq = esp_random();
@@ -314,6 +403,7 @@ static bool gmTcpInput(const uint8_t *s, size_t n) {
     }
     if (!g_gm.tcpState || sport != g_gm.tcpPeerPort) return false;
     if (flags & 0x04) {
+        g_swu.appendDiag("GM TCP RST");
         resetSipTcp();
         return false;
     }
@@ -409,11 +499,91 @@ static bool sendSipUdp(const uint8_t *payload, size_t len) {
     return g_swu.sendEspInnerUdp(g_swu.pcscfIp(), 5060, 5060, payload, len);
 }
 
+static bool sendSipAuto(const uint8_t *payload, size_t len) {
+    if (g_gm.active && g_gm.tcpClient && g_gm.tcpState == 2) {
+        return gmTcpSendData(payload, len);
+    }
+    return sendSipUdp(payload, len);
+}
+
 static void handleSipPacket(const char *msg, size_t copyLen);
 
 static void onEspInnerIpPacket(const uint8_t *ip, size_t len) {
-    if (!ip || len < 28) return;
-    if ((ip[0] >> 4) != 4) return;
+    if (!ip || len < 20) return;
+    if ((ip[0] >> 4) != 4) {
+        char d[48];
+        snprintf(d, sizeof(d), "IP drop v=%u len=%u", ip[0] >> 4, static_cast<unsigned>(len));
+        g_swu.appendDiag(d);
+        return;
+    }
+
+    // Reassemble fragmented inner IPv4 packets (e.g. >1400B Gm ESP 200 OK / 183 / INVITE).
+    static uint8_t s_reass[2400];
+    static uint16_t s_reassId = 0;
+    static uint8_t s_reassProto = 0;
+    static uint8_t s_reassSrc[4] = {0};
+    static size_t s_reassTotal = 0;
+    static size_t s_reassGot = 0;
+    static uint32_t s_reassMs = 0;
+    static bool s_reassHead = false;
+    static bool s_reassTail = false;
+
+    const size_t outerIhl = static_cast<size_t>(ip[0] & 0x0F) * 4;
+    if (outerIhl < 20 || outerIhl > len) return;
+    const uint16_t fragField = static_cast<uint16_t>((ip[6] << 8) | ip[7]);
+    const bool mf = (fragField & 0x2000) != 0;
+    const size_t fragOff = static_cast<size_t>(fragField & 0x1FFF) * 8;
+    if (mf || fragOff != 0) {
+        const uint16_t ipId = static_cast<uint16_t>((ip[4] << 8) | ip[5]);
+        const size_t payLen = len - outerIhl;
+        const uint32_t now = millis();
+        if (s_reassMs == 0 || (now - s_reassMs) > 3000UL ||
+            ipId != s_reassId || ip[9] != s_reassProto || memcmp(ip + 12, s_reassSrc, 4) != 0) {
+            s_reassId = ipId;
+            s_reassProto = ip[9];
+            memcpy(s_reassSrc, ip + 12, 4);
+            s_reassTotal = 0;
+            s_reassGot = 0;
+            s_reassHead = false;
+            s_reassTail = false;
+            s_reassMs = now;
+        }
+        if (outerIhl + fragOff + payLen > sizeof(s_reass)) {
+            s_reassMs = 0;
+            return;
+        }
+        if (fragOff == 0) {
+            memcpy(s_reass, ip, outerIhl);
+            s_reassHead = true;
+        }
+        memcpy(s_reass + 20 + fragOff, ip + outerIhl, payLen);
+        s_reassGot += payLen;
+        if (!mf) {
+            s_reassTotal = 20 + fragOff + payLen;
+            s_reassTail = true;
+        }
+        if (!s_reassHead || !s_reassTail || s_reassGot < (s_reassTotal - 20)) {
+            char fd[64];
+            snprintf(fd, sizeof(fd), "IP FRAG id=%04X off=%u mf=%d len=%u", ipId,
+                     static_cast<unsigned>(fragOff), mf ? 1 : 0, static_cast<unsigned>(payLen));
+            g_swu.appendDiag(fd);
+            return;
+        }
+        {
+            char fd[64];
+            snprintf(fd, sizeof(fd), "IP REASS OK id=%04X tot=%u", ipId, static_cast<unsigned>(s_reassTotal));
+            g_swu.appendDiag(fd);
+        }
+        s_reass[0] = 0x45;
+        s_reass[2] = static_cast<uint8_t>((s_reassTotal >> 8) & 0xFF);
+        s_reass[3] = static_cast<uint8_t>(s_reassTotal & 0xFF);
+        s_reass[6] = 0; s_reass[7] = 0;
+        ip = s_reass;
+        len = s_reassTotal;
+        s_reassMs = 0;
+    }
+
+    if (len < 28) return;
 
     static char msg[4096];
     size_t copyLen = 0;
@@ -421,7 +591,10 @@ static void onEspInnerIpPacket(const uint8_t *ip, size_t len) {
 
     if (ip[9] == 50) {
         // Inner 3GPP Gm IPsec ESP packet (transport mode)
-        if (!g_gm.active) return;
+        if (!g_gm.active) {
+            g_swu.appendDiag("GM drop inactive");
+            return;
+        }
         uint16_t frag = static_cast<uint16_t>((ip[6] << 8) | ip[7]);
         static uint8_t l4[1900];
         uint8_t proto = 0;
@@ -438,6 +611,9 @@ static void onEspInnerIpPacket(const uint8_t *ip, size_t len) {
             const bool fin = gmTcpInput(l4, l4Len);
             while (g_gm.tcpState == 2 && (pLen = gmTcpNextMessage(msg, sizeof(msg))) != 0) {
                 g_gm.rxViaTcp = true;
+                char td[56];
+                snprintf(td, sizeof(td), "GM RX/TCP(%uB): %.18s", static_cast<unsigned>(pLen), msg);
+                g_swu.appendDiag(td);
                 handleSipPacket(msg, pLen);
             }
             if (fin && g_gm.tcpState == 2) {
@@ -479,12 +655,20 @@ static void onEspInnerIpPacket(const uint8_t *ip, size_t len) {
             }
             return;
         }
-        if (dstPort != 5060 && dstPort != g_gm.uePortC && dstPort != g_gm.uePortS) return;
+        if (dstPort != 5060 && dstPort != g_gm.uePortC && dstPort != g_gm.uePortS) {
+            char ud[64];
+            snprintf(ud, sizeof(ud), "UDP drop %u->%u len=%u", srcPort, dstPort, static_cast<unsigned>(payloadLen));
+            g_swu.appendDiag(ud);
+            return;
+        }
         if (payloadLen < 12) return;
         copyLen = (payloadLen < sizeof(msg) - 1) ? payloadLen : (sizeof(msg) - 1);
         memcpy(msg, payload, copyLen);
         msg[copyLen] = '\0';
     } else {
+        char pd[56];
+        snprintf(pd, sizeof(pd), "IP drop proto=%u len=%u", ip[9], static_cast<unsigned>(len));
+        g_swu.appendDiag(pd);
         return;
     }
 
@@ -493,7 +677,7 @@ static void onEspInnerIpPacket(const uint8_t *ip, size_t len) {
 
 static void handleSipPacket(const char *msg, size_t copyLen) {
     const bool isResponse = strncmp(msg, "SIP/2.0 ", 8) == 0;
-    if (!isResponse && g_ussd.handle(msg, sendSipUdp)) return;
+    if (!isResponse && g_ussd.handle(msg, sendSipAuto)) return;
     if (isResponse) {
         char statusLine[48] = {0};
         const char *eol = strchr(msg, '\r');
@@ -508,7 +692,7 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
         char d[80];
         snprintf(d, sizeof(d), "SIP RX %s [%.*s]", statusLine + 8, 12, *method ? method : "?");
         g_swu.appendDiag(d);
-        if (g_ussd.handle(msg, sendSipUdp)) return;
+        if (g_ussd.handle(msg, sendSipAuto)) return;
         if (strncmp(msg + 8, "494", 3) == 0 && strcmp(method, "MESSAGE") == 0) {
             snprintf(d, sizeof(d), "SMS security: GM=%s Verify=%s Via=%u",
                      g_gm.active ? "on" : "off", g_ims.securityVerify()[0] ? "set" : "missing",
@@ -574,6 +758,33 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
             strstr(cseqHdr, "INVITE") != nullptr &&
             strcmp(cidHdr, g_call.callId) == 0) {
             int code = atoi(msg + 8);
+            if (code == 183) {
+                char rq[48] = {0}, rs[24] = {0}, se[32] = {0};
+                ImsSipClient::extractHeaderValue(msg, "Require", rq, sizeof(rq));
+                ImsSipClient::extractHeaderValue(msg, "RSeq", rs, sizeof(rs));
+                ImsSipClient::extractHeaderValue(msg, "Session-Expires", se, sizeof(se));
+                if (rq[0] || rs[0] || se[0]) {
+                    char hd[128];
+                    snprintf(hd, sizeof(hd), "183 HDR: req=%s rseq=%s se=%s", rq, rs, se);
+                    g_swu.appendDiag(hd);
+                }
+            }
+            if (code == 183 && g_vm.isEnabled() && !g_vm.isActive()) {
+                IPAddress rtpIp;
+                uint16_t rtpPort = 0;
+                uint8_t chosenPt = 8;
+                char codecsSum[96] = {0};
+                bool isAmr = false, amrOa = true;
+                if (VoicemailManager::parseRemoteSdp(msg, rtpIp, rtpPort, chosenPt, codecsSum, sizeof(codecsSum), &isAmr, &amrOa)) {
+                    if (g_call.connectedAtMs == 0) g_call.connectedAtMs = millis();
+                    char cdiag[120];
+                    snprintf(cdiag, sizeof(cdiag), "OUT 183 SDP: %s (pt=%u%s)", codecsSum, chosenPt, isAmr ? " AMR" : "");
+                    g_swu.appendDiag(cdiag);
+                    g_vm.startSession(g_call.peer, appNowTimestamp().c_str(), rtpIp, rtpPort, chosenPt, isAmr, amrOa);
+                    g_swu.appendDiag("CALL 183 -> VM recording");
+                }
+                return;
+            }
             if (code >= 200) {
                 char toHdr[192] = {0};
                 char contactHdr[192] = {0};
@@ -587,12 +798,14 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
                 snprintf(g_call.reqUri, sizeof(g_call.reqUri), "%s", reqUri);
 
                 static char ackBuf[768];
+                const bool useTcpAck = (g_gm.active && g_gm.tcpClient && g_gm.tcpState == 2);
                 String innerStr = g_swu.innerIp().toString();
                 size_t aLen = g_ims.buildAck(g_id, innerStr.c_str(), g_call.reqUri,
                                              g_call.toHdr, g_call.fromTag, g_call.callId,
-                                             g_call.inviteCseq, ackBuf, sizeof(ackBuf));
+                                             g_call.inviteCseq, ackBuf, sizeof(ackBuf), useTcpAck);
                 if (aLen > 0) {
-                    sendSipUdp(reinterpret_cast<const uint8_t *>(ackBuf), aLen);
+                    if (useTcpAck) sendSipAuto(reinterpret_cast<const uint8_t *>(ackBuf), aLen);
+                    else sendSipUdp(reinterpret_cast<const uint8_t *>(ackBuf), aLen);
                 }
                 if (code == 200) {
                     IPAddress rtpIp;
@@ -606,20 +819,25 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
                         snprintf(cdiag, sizeof(cdiag), "OUT SDP: %s (pt=%u%s)", codecsSum, chosenPt, isAmr ? " AMR" : "");
                         g_swu.appendDiag(cdiag);
                     }
-                    if (g_vm.isEnabled() && hasSdp) {
+                    if (g_vm.isEnabled() && (hasSdp || g_vm.isActive())) {
                         g_call.state = CallState::IN_ANSWERED;
+                        if (g_call.connectedAtMs == 0) g_call.connectedAtMs = millis();
                         g_call.hangupAtMs = 0UL; // Handled by voicemail greeting/max-duration/BYE
-                        g_vm.startSession(g_call.peer, appNowTimestamp().c_str(), rtpIp, rtpPort, chosenPt, isAmr, amrOa);
+                        if (!g_vm.isActive()) {
+                            g_vm.startSession(g_call.peer, appNowTimestamp().c_str(), rtpIp, rtpPort, chosenPt, isAmr, amrOa);
+                        }
                         recordCall(true, g_call.peer, "voicemail");
                         g_swu.appendDiag("CALL 200 OK -> VM greeting");
                     } else if (g_vm.config().autoHangupSec == 0) {
                         g_call.state = CallState::IN_ANSWERED;
+                        if (g_call.connectedAtMs == 0) g_call.connectedAtMs = millis();
                         g_call.hangupAtMs = 0UL;
                         recordCall(true, g_call.peer, "answered (manual)");
                         g_swu.appendDiag("CALL 200 OK -> manual");
                     } else {
                         uint16_t ah = g_vm.config().autoHangupSec;
                         g_call.state = CallState::IN_ANSWERED;
+                        if (g_call.connectedAtMs == 0) g_call.connectedAtMs = millis();
                         g_call.hangupAtMs = millis() + static_cast<uint32_t>(ah) * 1000UL;
                         char st[32];
                         snprintf(st, sizeof(st), "answered (%us)", ah);
@@ -643,6 +861,23 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
         if (strcmp(method, "REGISTER") != 0) return;
         if (strncmp(msg + 8, "200", 3) == 0) {
             g_akaRetries = 0;
+            char hdrTmp[256] = {0};
+            if (ImsSipClient::extractHeaderValue(msg, "Contact", hdrTmp, sizeof(hdrTmp))) {
+                const char *ex = strcasestr(hdrTmp, "expires=");
+                char cd[220];
+                snprintf(cd, sizeof(cd), "REG200 contact-exp=%.190s", ex ? ex : "none");
+                g_swu.appendDiag(cd);
+            }
+            if (ImsSipClient::extractHeaderValue(msg, "P-Associated-URI", hdrTmp, sizeof(hdrTmp))) {
+                g_swu.appendDiag("REG200 PAU=Y");
+            } else {
+                g_swu.appendDiag("REG200 PAU=N");
+            }
+            if (ImsSipClient::extractHeaderValue(msg, "Path", hdrTmp, sizeof(hdrTmp))) {
+                char pd[160];
+                snprintf(pd, sizeof(pd), "REG200 Path=%.140s", hdrTmp);
+                g_swu.appendDiag(pd);
+            }
             if (g_ims.serviceRoute()[0]) {
                 char srd[180];
                 snprintf(srd, sizeof(srd), "SR=%s", g_ims.serviceRoute());
@@ -712,6 +947,9 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
                 }
                 if (auth.ok || isAuts) {
                     if (auth.ok && hasSecurityOffer && g_gm.parseSecurityServer(secSrv)) {
+                        if (g_gm.tcpClient) {
+                            resetSipTcp();
+                        }
                         g_gm.setKeys(auth.ck, auth.ik);
                         g_ims.acceptSecurityOffer(secSrv);
                         char gmInfo[128];
@@ -728,17 +966,23 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
                                                             nullptr, 0,
                                                             g_sipCnonce, g_sipNc, isAuts,
                                                             respHex, sizeof(respHex), selQop)) {
-                        static char sipBuf[1400];
+                        const bool isTim = (strcmp(g_id.mcc, "222") == 0 && (strcmp(g_id.mnc, "01") == 0 || strcmp(g_id.mnc, "001") == 0));
+                        const bool useTcpReg = isTim && g_gm.active;
+                        static char sipBuf[1800];
                         String innerStr = g_swu.innerIp().toString();
                         size_t n = g_ims.buildRegister(g_id, innerStr.c_str(), &ch, respHex,
                                                        isAuts ? autsB64 : nullptr,
                                                        g_sipCnonce, g_sipNc++,
-                                                       sipBuf, sizeof(sipBuf));
+                                                       sipBuf, sizeof(sipBuf),
+                                                       useTcpReg);
                         if (n > 0) {
-                            bool ok = sendSipUdp(reinterpret_cast<const uint8_t *>(sipBuf), n);
-                            char txDiag[80];
-                            snprintf(txDiag, sizeof(txDiag), "SIP TX %s (n=%u gm=%d ok=%d)",
+                            bool ok = useTcpReg
+                                ? gmTcpOpenAndSend(reinterpret_cast<const uint8_t *>(sipBuf), n)
+                                : sendSipUdp(reinterpret_cast<const uint8_t *>(sipBuf), n);
+                            char txDiag[96];
+                            snprintf(txDiag, sizeof(txDiag), "SIP TX %s%s (n=%u gm=%d ok=%d)",
                                      isAuts ? "REGISTER+AUTS" : "REGISTER+AKA",
+                                     useTcpReg ? "/TCP" : "",
                                      static_cast<unsigned>(n),
                                      g_gm.active ? 1 : 0, ok ? 1 : 0);
                             g_swu.appendDiag(txDiag);
@@ -811,6 +1055,7 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
 
         g_call = ActiveCall{};
         g_call.state = CallState::IN_ANSWERED;
+        g_call.connectedAtMs = millis();
         uint16_t ahSec = g_vm.config().autoHangupSec;
         g_call.hangupAtMs = (vmMode || ahSec == 0) ? 0UL : (millis() + static_cast<uint32_t>(ahSec) * 1000UL);
         snprintf(g_call.peer, sizeof(g_call.peer), "%s", caller[0] ? caller : "unknown");
@@ -848,14 +1093,14 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
         }
     } else if (strncmp(msg, "ACK ", 4) == 0) {
         g_swu.appendDiag("SIP RX ACK");
-    } else if (strncmp(msg, "OPTIONS ", 8) == 0) {
-        // P-CSCF liveness probe: must answer 200 OK or the network treats the UE as unreachable.
+    } else if (strncmp(msg, "OPTIONS ", 8) == 0 || strncmp(msg, "NOTIFY ", 7) == 0) {
+        // Answer P-CSCF OPTIONS probes and Event:reg NOTIFY with 200 OK.
         static char optBuf[768];
         String innerStr = g_swu.innerIp().toString();
-        size_t oLen = ImsSipClient::buildSimpleResponse(msg, 200, "OK", innerStr.c_str(), false, nullptr, optBuf, sizeof(optBuf));
+        size_t oLen = ImsSipClient::buildSimpleResponse(msg, 200, "OK", innerStr.c_str(), false, nullptr, optBuf, sizeof(optBuf), -1, false, true, g_ims.sigContactPort());
         if (oLen > 0) {
             sendSipUdp(reinterpret_cast<const uint8_t *>(optBuf), oLen);
-            g_swu.appendDiag("SIP RX OPTIONS -> 200 OK");
+            g_swu.appendDiag(strncmp(msg, "NOTIFY ", 7) == 0 ? "SIP RX NOTIFY -> 200 OK" : "SIP RX OPTIONS -> 200 OK");
         }
     } else if (strncmp(msg, "BYE ", 4) == 0 || strncmp(msg, "CANCEL ", 7) == 0) {
         static char okBuf[768];
@@ -863,6 +1108,12 @@ static void handleSipPacket(const char *msg, size_t copyLen) {
         size_t okLen = ImsSipClient::buildSimpleResponse(msg, 200, "OK", innerStr.c_str(), false, nullptr, okBuf, sizeof(okBuf));
         if (okLen > 0) sendSipUdp(reinterpret_cast<const uint8_t *>(okBuf), okLen);
         g_swu.appendDiag(strncmp(msg, "BYE ", 4) == 0 ? "CALL RX BYE -> 200 OK" : "CALL RX CANCEL -> 200 OK");
+        char rsn[96] = {0};
+        if (ImsSipClient::extractHeaderValue(msg, "Reason", rsn, sizeof(rsn))) {
+            char rd[120];
+            snprintf(rd, sizeof(rd), "BYE Reason: %s", rsn);
+            g_swu.appendDiag(rd);
+        }
         finishVmAndNotify();
         g_call = ActiveCall{};
     } else if (strncmp(msg, "MESSAGE ", 8) == 0) {
@@ -1059,6 +1310,7 @@ static void runSimProbe() {
     Serial.printf("[SIM] Probing ISO 7816-3 (RX=%d, TX=%d, CLK=%d, RST=%d, VCC=%d)...\n",
                   SIM_IO_GPIO, SIM_IO_TX_GPIO, SIM_CLK_GPIO, SIM_RST_GPIO, SIM_VCC_EN_GPIO);
     if (!g_sim.loadIdentity(g_id)) {
+        if (g_sim.lastDiag()[0]) g_swu.appendDiag(g_sim.lastDiag());
         Serial.printf("[SIM] ATR valid: %s (len=%u)\n",
                       g_id.atrValid ? "YES" : "NO",
                       static_cast<unsigned>(g_id.atrLen));
@@ -1357,6 +1609,7 @@ bool appSwitchProfile(const char *target, String &msgOut) {
 
 TelegramBot &appTelegram() { return g_tg; }
 VoicemailManager &appVoicemail() { return g_vm; }
+const char *appSipImei() { return g_ims.sipImei(); }
 
 void setup() {
     Serial.begin(115200);
@@ -1369,6 +1622,12 @@ void setup() {
     g_smsStore.begin();
     g_carriers.begin();
     g_vm.begin();
+    g_audioWs.setTxCallback([](const uint8_t *ulaw, size_t len) {
+        g_vm.pushLiveTx(ulaw, len);
+    });
+    g_vm.setLiveRxCallback([](uint8_t pt, const uint8_t *g711, size_t len) {
+        if (g_audioWs.hasClient()) g_audioWs.sendAudio(pt, g711, len);
+    });
     g_tg.begin();
     g_tg.setCallbacks(appSendSms, appDialCall, appGetStatusText, appTunnelControl,
                       appListProfilesText, appSwitchProfile);
@@ -1383,6 +1642,7 @@ void setup() {
     // Connect to Wi-Fi (secrets.h or saved NVS) with SoftAP fallback.
     connectWifi();
     g_web.begin(80);
+    g_audioWs.begin(81);
 
     printHelp();
     Serial.print("\n> ");
@@ -1390,6 +1650,13 @@ void setup() {
 
 void loop() {
     g_web.handleClient();
+    g_audioWs.poll();
+    if (g_rebootAtMs != 0 && static_cast<int32_t>(millis() - g_rebootAtMs) >= 0) {
+        g_swu.appendDiag("System: rebooting ESP32");
+        Serial.flush();
+        delay(100);
+        ESP.restart();
+    }
     g_swu.poll();
     bool busyCallOrIke = (g_call.state != CallState::NONE) ||
                          (g_swu.state() != SwuState::IDLE &&
@@ -1404,9 +1671,33 @@ void loop() {
             g_registerStarted = millis();
             sendInitialSipRegister();
         } else if (!g_ims.isRegistered() && millis() - g_registerStarted >= 35000) {
+            g_lastRegRefreshMs = 0;
             g_swu.requestReconnect("Watchdog: IMS registration timed out");
+        } else if (g_ims.isRegistered()) {
+            g_watchdogRestarts = 0;
+            if (g_lastRegRefreshMs == 0) {
+                g_lastRegRefreshMs = millis();
+            } else if (millis() - g_lastRegRefreshMs >= 900000UL) {
+                g_lastRegRefreshMs = millis();
+                const bool isTim = (strcmp(g_id.mcc, "222") == 0 && (strcmp(g_id.mnc, "01") == 0 || strcmp(g_id.mnc, "001") == 0));
+                if (isTim && g_gm.active && g_gm.tcpClient && g_gm.tcpState == 2) {
+                    static char refBuf[1800];
+                    String innerStr = g_swu.innerIp().toString();
+                    size_t rn = g_ims.buildRegister(g_id, innerStr.c_str(), nullptr, nullptr, nullptr, nullptr, 0,
+                                                    refBuf, sizeof(refBuf), true);
+                    if (rn > 0 && gmTcpSendData(reinterpret_cast<const uint8_t *>(refBuf), rn)) {
+                        g_swu.appendDiag("SIP TX re-REGISTER/TCP (15m refresh)");
+                    } else {
+                        g_swu.appendDiag("SIP TX re-REGISTER (15m refresh)");
+                        sendInitialSipRegister();
+                    }
+                } else {
+                    g_swu.appendDiag("SIP TX re-REGISTER (15m refresh)");
+                    sendInitialSipRegister();
+                }
+            }
         }
-        g_ussd.poll(sendSipUdp);
+        g_ussd.poll(sendSipAuto);
         if (g_vm.isActive()) {
             IPAddress txIp;
             uint16_t txPort = 0;
@@ -1419,6 +1710,7 @@ void loop() {
             if (expire) {
                 appHangupCall();
             }
+            g_swu.poll();
         }
         if (g_call.state == CallState::IN_ANSWERED && g_call.hangupAtMs != 0 &&
             static_cast<int32_t>(millis() - g_call.hangupAtMs) >= 0) {
@@ -1426,11 +1718,19 @@ void loop() {
         }
     } else {
         if (g_sipRegSent) {
+            g_lastRegRefreshMs = 0;
             resetImsSession();
         }
         if (g_swu.wantsAutoReconnect() && (g_swu.state() == SwuState::ERROR || g_swu.state() == SwuState::IDLE) &&
             millis() - g_lastTunnelAttempt >= 8000) {
             if (WiFi.status() == WL_CONNECTED) {
+                g_watchdogRestarts++;
+                if (g_watchdogRestarts >= 5) {
+                    g_swu.appendDiag("Watchdog: 5 failed restarts -> rebooting ESP32");
+                    Serial.flush();
+                    delay(200);
+                    ESP.restart();
+                }
                 g_swu.appendDiag("Watchdog: restarting VoWiFi");
                 startVowifiAttempt();
             } else {
@@ -1457,5 +1757,5 @@ void loop() {
             g_cmdBuf[g_cmdLen++] = c;
         }
     }
-    delay(g_vm.isActive() ? 1 : 5);
+    if (!g_vm.isActive()) delay(5);
 }

@@ -3,8 +3,21 @@
 **独立运行于 ESP32-S3 的纯 Wi-Fi VoWiFi / SMS over IP 与 eUICC LPA 固件（无蜂窝射频、无基带、无需 Linux 主机）。**  
 **Standalone ESP32-S3 firmware for Wi-Fi-only VoWiFi / SMS over IP and eUICC LPA management (no cellular RF, no baseband, no Linux host).**
 
-> **当前状态 / Status**: 已在 **ESP32-S3 N16R8 (`9eSIM eLPA v2.0.1`)** 上实测验证 **4 个运营商**：`spusu UK (234-40)`、`spusu IT (222-56)`、`VOXI / Vodafone UK (234-15)` 与 `Vodafone IT (222-10)` —— 支持 eUICC 切卡、`SWu` IPsec 隧道、`Gm` IPsec ESP (3GPP TS 33.203)、IMS SIP 注册、双向 SMS（支持运营商）、双向 VoWiFi 通话、**本地 AMR-NB / G.711 语音留言（Segreteria VoWiFi）** 及 Telegram 机器人路由。  
-> Verified live on **ESP32-S3 N16R8 (`9eSIM eLPA v2.0.1`)** across **4 carriers**: `spusu UK (234-40)`, `spusu IT (222-56)`, `VOXI / Vodafone UK (234-15)`, and `Vodafone IT (222-10)` — eUICC profile switching, `SWu` IPsec tunnel, `Gm` IPsec ESP (3GPP TS 33.203), IMS SIP registration, two-way SMS (where supported by the carrier), two-way VoWiFi calls, **local AMR-NB / G.711 VoWiFi answering machine**, and Telegram bot routing.
+> **当前状态 / Status**: 已在 **ESP32-S3 N16R8 (`9eSIM eLPA v2.0.1`)** 上实测验证 **5 个运营商**：`TIM Italy (222-01)`、`Vodafone IT (222-10)`、`VOXI / Vodafone UK (234-15)`、`spusu UK (234-40)` 与 `spusu IT (222-56)` —— 支持 eUICC 切卡（含 9eSIM B1 / GlocalMe）、`SWu` IPsec 隧道（`DH-14` / `DH-16` + `SHA2-512` + `SKF` 分片重组 + 按 PLMN 动态上传 CA 证书）、`Gm` IPsec ESP (3GPP TS 33.203, UDP + 主动/被动 TCP)、IMS SIP 注册、双向 SMS（支持运营商）、双向 VoWiFi 通话（实时 `MM:SS` 计时器）、**本地 AMR-NB / G.711 语音留言（Segreteria VoWiFi，最高 90 s 零丢包录音）** 及 Telegram 机器人路由。  
+> Verified live on **ESP32-S3 N16R8 (`9eSIM eLPA v2.0.1`)** across **5 carriers**: `TIM Italy (222-01)`, `Vodafone IT (222-10)`, `VOXI / Vodafone UK (234-15)`, `spusu UK (234-40)`, and `spusu IT (222-56)` — eUICC profile switching (incl. 9eSIM B1 / GlocalMe), `SWu` IPsec tunnel (`DH-14` / `DH-16` + `SHA2-512` + `SKF` reassembly + dynamic per-PLMN CA cert upload), `Gm` IPsec ESP (3GPP TS 33.203, UDP + active/passive TCP), IMS SIP registration, two-way SMS (where supported by the carrier), two-way VoWiFi calls (live `MM:SS` timer), **local AMR-NB / G.711 VoWiFi answering machine (up to 90 s zero-drop recording)**, and Telegram bot routing.
+
+### 已验证运营商对比 / Verified Carriers Matrix
+
+| Carrier / 运营商 | PLMN | `SWu` IKEv2 | `Gm` IPsec / SIP | Notes / 说明 |
+| --- | --- | --- | --- | --- |
+| **TIM Italy** | `222-01` | `DH-16` / `AES-256` / `SHA2-512` + `SKF` + dynamic CA (`/certs/222-01.der`) | `sec-agree` (first try) + **active `Gm TCP`** | Outbound `INVITE` → `183` → `200 OK` → `90 s` continuous RTP recording + clean `BYE/TCP`; `Cellular-Network-Info` required; USSD not enabled by TIM (`SIP 404`) |
+| **Vodafone Italy** | `222-10` | `DH-14` / `AES-CBC` / `SHA-256` | `sec-agree` + `Gm ESP` (UDP) | Outbound & inbound calls + AMR-NB (`oa0`) greeting & recording verified live |
+| **VOXI / Vodafone UK** | `234-15` | `DH-14` / `AES-CBC` / `SHA-256` | `sec-agree` + `Gm ESP` (UDP + passive TCP) | `IMS 200 OK`, inbound calls & SMS RX (`RP-ACK` on same TCP conn) verified live |
+| **spusu UK** | `234-40` | `DH-14` / `AES-CBC` / `SHA-256` | Plaintext SIP inside `SWu ESP` | `IMS 200 OK`, SMS RX/TX & calls IN/OUT verified live |
+| **spusu Italy** | `222-56` | `DH-14` / `AES-CBC` / `SHA-256` | Plaintext SIP inside `SWu ESP` | `IMS 200 OK`, SMS RX/TX (Unicode/emoji) & calls IN/OUT verified live |
+
+> **注 / Note**: 仓库内**不包含任何运营商 CA 证书**；需要验证 ePDG 服务器证书的运营商（如 TIM Italy `222-01`）可通过 Web UI **Carrier Profiles → ePDG CA Certificate** 动态上传 DER/PEM 证书到设备 `LittleFS` (`/certs/<mcc>-<mnc>.der`)。  
+> No carrier CA certificates are bundled in this repo; for carriers requiring ePDG server CA verification (e.g. TIM Italy `222-01`), upload your own DER/PEM CA certificate via **Carrier Profiles → ePDG CA Certificate** (`/api/carriers/ca`, stored in device `LittleFS`).
 
 ---
 
@@ -17,7 +30,7 @@
 - **独立 `SWu` + `Gm` IPsec 隧道**：`IKE_SA_INIT` (DH-14) → `IKE_AUTH` (`EAP-AKA` 严格遵循 FIPS 186-2 `G(t,c)` PRF) → `SWu` IPsec ESP (AES-CBC / HMAC-SHA256) + `DPD` (`exch=37`, `flags=0x28`)；遇到 `421 Extension Required` 时自动启用 **`Gm` IPsec ESP**（`AES-128-CBC` + `HMAC-SHA-1-96`，支持 UDP 与入站被动 TCP），兼容多行折叠 `WWW-Authenticate` 与 `port-s` `Via`/`Contact`。
 - **IMS SMS over IP**：`SIP REGISTER`（`401` → `REGISTER+AKA` → `200 OK`）、`3GPP RP-DATA / TPDU`（`GSM-7` / `UCS-2`）、从下行短信自动学习 SMSC、3GPP TS 24.341 `RP-ACK`（同 TCP 连接回包 + 去重）、`LittleFS` 持久化存储、单条删除 / 清空、**CSV (UTF-8 BOM) / Excel (`.xls`) 导出**。
 - **VoWiFi 通话与本地语音留言（`Segreteria VoWiFi`）**：支持双向来去电、可自定义自动挂断时长（`0` 为手动）、拨号盘 `+` 键；开启语音留言后，对运营商表现为普通 `sendrecv` 接听，**全程在 ESP32 本地**播放问候语并录音，支持 **G.711 (`PCMA`/`PCMU`) 与 AMR-NB 8 kHz (`libopencore-amrnb`, `oa0`/`oa1`, `MR122`)**、自定义音频上传（最长 20 s）、浏览器 TTS 预览、WAV 流式播放与下载。
-- **烧录自动递增版本号**：`scripts/bump_version.py` 在执行 `upload` 时自动递增 `include/config.h` 中的补丁版本号（当前 **`0.2.31`**）。
+- **烧录自动递增版本号**：`scripts/bump_version.py` 在执行 `upload` 时自动递增 `include/config.h` 中的补丁版本号（当前 **`0.2.88`**）。
 - **Telegram Bot 路由**：通过 API Token 或 **二维码配对**（`/start <CODE>`），自动转发来信 / 来电，并支持 `/status`、`/start`、`/stop`、`/profiles`、`/switch <序号|ICCID>`、`/sms <号码> <内容>`（支持完整 Unicode 与 emoji）、`/call <号码>`。
 - **多语言 Web UI + NTP 时间戳**：支持 **8 种语言**（Italiano / English / 简体中文 / 繁體中文 / Français / Deutsch / 日本語 / Español），并通过 NTP 输出可读时间戳（`YYYY-MM-DD HH:MM:SS`）。
 
@@ -30,7 +43,7 @@
 - **Standalone `SWu` + `Gm` IPsec Tunnel**: `IKE_SA_INIT` (DH-14) → `IKE_AUTH` (`EAP-AKA` with exact FIPS 186-2 `G(t,c)` PRF) → `SWu` IPsec ESP (AES-CBC / HMAC-SHA256) + `DPD` (`exch=37`, `flags=0x28` per RFC 7296) + auto-reconnect watchdog; auto-enables **`Gm` IPsec ESP** (`AES-128-CBC` + `HMAC-SHA-1-96`, UDP + passive inbound TCP) on `421 Extension Required`, with folded `WWW-Authenticate` parsing and protected `port-s` `Via`/`Contact`.
 - **IMS SMS over IP**: `SIP REGISTER` (`401` → `REGISTER+AKA` → `200 OK`), `3GPP RP-DATA / TPDU` (`GSM-7` / `UCS-2`), automatic SMSC learning from inbound SMS, 3GPP TS 24.341 `RP-ACK` (same-TCP reply + deduplication), persistent `LittleFS` archive, single/bulk delete, and **CSV (UTF-8 BOM) / Excel (`.xls`) export**.
 - **VoWiFi Voice & Local Answering Machine (`Segreteria VoWiFi`)**: Inbound/outbound calls, configurable auto-hangup timer (`0` = manual), dialer `+` button; answers as a normal `sendrecv` call with **zero carrier voicemail headers**, handling greeting playback & recording **100% locally** over **G.711 (`PCMA`/`PCMU`) and AMR-NB 8 kHz (`libopencore-amrnb`, `oa0`/`oa1`, `MR122`)**, custom greeting upload (up to 20 s), browser TTS preview, and 16-bit PCM WAV streaming/download.
-- **Auto-versioning on Flash**: `scripts/bump_version.py` automatically bumps the patch version in `include/config.h` on PlatformIO `upload` (currently **`0.2.31`**).
+- **Auto-versioning on Flash**: `scripts/bump_version.py` automatically bumps the patch version in `include/config.h` on PlatformIO `upload` (currently **`0.2.88`**).
 - **Telegram Bot Routing**: Pair via API or **QR code** (`/start <CODE>`), auto-forward inbound SMS & calls, and control via `/status`, `/start`, `/stop`, `/profiles`, `/switch <index|iccid>`, `/sms <number> <text>` (full Unicode & emoji), `/call <number>`.
 - **8-Language Web UI + NTP Timestamps**: Italiano, English, 简体中文, 繁體中文, Français, Deutsch, 日本語, Español, with human-readable NTP timestamps (`YYYY-MM-DD HH:MM:SS`).
 
@@ -49,7 +62,8 @@
   ├─ swu_ike.{h,cpp}          IKEv2 + EAP-AKA (FIPS 186-2) + ESP + DPD (0x28) + watchdog
   ├─ gm_ipsec.{h,cpp}         3GPP TS 33.203 Gm IPsec ESP (AES-128-CBC + HMAC-SHA-1-96)
   ├─ ims_sip.{h,cpp}          SIP REGISTER/AKA, MESSAGE, RP-ACK, INVITE/ACK/BYE (MMTel)
-  ├─ voicemail.{h,cpp}        Local VoWiFi answering machine (G.711 + AMR-NB RTP -> WAV)
+  ├─ audio_ws.{h,cpp}         RFC 6455 binary WebSocket live audio (:81, browser speaker/mic)
+  ├─ voicemail.{h,cpp}        Local VoWiFi answering machine (PSRAM + G.711/AMR-NB + in-band DTMF)
   ├─ ussd_session.{h,cpp}     USSD over IMS session helper
   ├─ sms_tpdu.{h,cpp}         3GPP RP-DATA / TPDU (GSM-7 & UCS-2) + 00->+ normalization
   ├─ sms_store.{h,cpp}        Persistent LittleFS SMS archive (/sms.tsv)
@@ -148,7 +162,7 @@ uvx --from platformio pio run -t upload --upload-port /dev/cu.usbserial-310
 | `/api/ussd` | POST | Send USSD request over IMS |
 | `/api/ims/imei` | GET/POST | Read/save device SIP IMEI (NVS, RFC 7254 URN) |
 | `/api/log` \| `/api/log/clear` | GET/POST | Live diagnostic console log |
-| `/api/carriers` \| `/save` \| `/delete` | GET/POST | Manage dynamic carrier profiles in `LittleFS` |
+| `/api/carriers` \| `/save` \| `/delete` \| `/ca` | GET/POST/DELETE | Manage dynamic carrier profiles & per-PLMN ePDG CA certs in `LittleFS` |
 | `/api/telegram` \| `/save` \| `/pair` \| `/test` | GET/POST | Configure Telegram bot, generate QR pairing URL, send test |
 
 ---

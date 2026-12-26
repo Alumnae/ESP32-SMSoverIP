@@ -53,31 +53,39 @@ bool SimIso7816::begin(uint32_t clkHz) {
     pinMode(_rstPin, OUTPUT);
     digitalWrite(_rstPin, LOW);
 
-    setIoInput();
+    // Configure LEDC timer/channel for CLK output (50% duty).
+    // Use 1-bit resolution (duty=1) for finer integer clock division on ESP32-S3 80 MHz APB,
+    // and derive the UART baud rate from the ACTUAL achieved LEDC frequency so baud error < 0.1%.
+    double actualClk = ledcSetup(kLedcChannel, _clkHz, 1);
+    if (actualClk > 100000.0) {
+        _clkHz = static_cast<uint32_t>(actualClk + 0.5);
+        _etuUs = static_cast<uint32_t>((372ULL * 1000000ULL + (_clkHz / 2)) / _clkHz);
+    }
+    ledcAttachPin(_clkPin, kLedcChannel);
+    stopClock();
 
-    // Configure hardware UART1 for ISO 7816-3 (8E2, Fi=372 Di=1 -> baud = f_clk / 372).
+    // Configure hardware UART1 for ISO 7816-3 (8E2, Fi=372 Di=1 -> baud = actual_f_clk / 372).
     if (SIM_IO_TX_GPIO >= 0) {
-        const uint32_t baud = _clkHz / 372UL;
+        _baud = (_clkHz + 186UL) / 372UL;
         if (g_simUart) {
             uartEnd(kSimUart);
             g_simUart = nullptr;
         }
-        g_simUart = uartBegin(kSimUart, baud, SERIAL_8E2, _ioPin, SIM_IO_TX_GPIO, 256, 256, 0, 122);
+        g_simUart = uartBegin(kSimUart, _baud, SERIAL_8E2, _ioPin, SIM_IO_TX_GPIO, 256, 256, 0, 122);
         if (g_simUart) {
             uartSetMode(g_simUart, UART_MODE_RS485_HALF_DUPLEX);
-            uartSetRxTimeout(g_simUart, 2);
+            uartSetRxTimeout(g_simUart, 3);
             uartFlush(g_simUart);
+            gpio_pullup_en(static_cast<gpio_num_t>(_ioPin));
             // Default to RX mode (disconnect TX from SIM IO path).
             uartSetPins(kSimUart, _ioPin, SIM_IO_TX_GPIO, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
-            Serial.printf("[SIM] UART1 half-duplex ready: baud=%lu RX=%d TX=%d\n",
-                          static_cast<unsigned long>(baud), _ioPin, SIM_IO_TX_GPIO);
+            snprintf(_lastDiag, sizeof(_lastDiag), "SIM UART clk=%luHz baud=%lu",
+                     static_cast<unsigned long>(_clkHz), static_cast<unsigned long>(_baud));
+            Serial.printf("[SIM] UART1 half-duplex ready: clk=%luHz baud=%lu RX=%d TX=%d\n",
+                          static_cast<unsigned long>(_clkHz),
+                          static_cast<unsigned long>(_baud), _ioPin, SIM_IO_TX_GPIO);
         }
     }
-
-    // Configure LEDC timer/channel for CLK output (50% duty, 2-bit resolution like 9eSIM eLPA).
-    ledcSetup(kLedcChannel, _clkHz, 2);
-    ledcAttachPin(_clkPin, kLedcChannel);
-    stopClock();
 
     return true;
 }
@@ -88,7 +96,7 @@ void SimIso7816::setVcc(bool on) {
 }
 
 void SimIso7816::startClock() {
-    ledcWrite(kLedcChannel, 2); // 50% duty cycle with 2-bit resolution
+    ledcWrite(kLedcChannel, 1); // 50% duty cycle with 1-bit resolution
 }
 
 void SimIso7816::stopClock() {
@@ -216,7 +224,7 @@ void SimIso7816::powerOff() {
     digitalWrite(_rstPin, LOW);
     delay(2);
     stopClock();
-    setIoInput();
+    if (!g_simUart) setIoInput();
     setVcc(false);
     _powered = false;
 }
@@ -226,41 +234,66 @@ bool SimIso7816::resetAndReadAtr(SimIdentity &id) {
     _inverse = false;
 
     powerOff();
-    delay(20);
+    delay(25);
 
     // ISO 7816-3 cold activation sequence: VCC -> IO released -> CLK -> RST HIGH.
     setVcc(true);
-    delay(5);
-    setIoInput();
-    startClock();
-    // Wait at least 40,000 clock cycles (~12 ms at 3.5712 MHz) before raising RST.
-    if (g_simUart) {
+    delay(10);
+    if (!g_simUart) {
+        setIoInput();
+    } else {
+        gpio_pullup_en(static_cast<gpio_num_t>(_ioPin));
         uartSetPins(kSimUart, _ioPin, SIM_IO_TX_GPIO, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    }
+    startClock();
+    // Wait at least 40,000 clock cycles (~12 ms at 3.57 MHz) before raising RST.
+    delay(15);
+    if (g_simUart) {
         uart_flush_input(kSimUart);
     }
-    delay(15);
     digitalWrite(_rstPin, HIGH);
 
-    uint8_t ts = 0;
-    if (!rxByte(ts, 120)) {
-        return false;
-    }
-
-    if (ts == 0x3B) {
-        _inverse = false;
-    } else if (ts == 0x3F) {
-        _inverse = true;
+    // Read raw ATR bytes (capture all bytes for diagnostics).
+    uint8_t raw[48] = {0};
+    size_t rawLen = 0;
+    if (g_simUart && SIM_IO_TX_GPIO >= 0) {
+        int n = uart_read_bytes(kSimUart, raw, sizeof(raw), pdMS_TO_TICKS(250));
+        if (n > 0) rawLen = static_cast<size_t>(n);
+        if (rawLen > 0 && rawLen < sizeof(raw)) {
+            int n2 = uart_read_bytes(kSimUart, raw + rawLen, sizeof(raw) - rawLen, pdMS_TO_TICKS(100));
+            if (n2 > 0) rawLen += static_cast<size_t>(n2);
+        }
     } else {
-        return false;
+        uint8_t b = 0;
+        while (rawLen < sizeof(raw) && rxByte(b, rawLen == 0 ? 250 : 100)) {
+            raw[rawLen++] = b;
+        }
     }
 
+    // Format diagnostic snapshot: clk, baud, rawLen, first 16 raw bytes.
+    size_t dp = static_cast<size_t>(snprintf(_lastDiag, sizeof(_lastDiag),
+                "ATR clk=%lu baud=%lu n=%u:",
+                static_cast<unsigned long>(_clkHz), static_cast<unsigned long>(_baud),
+                static_cast<unsigned>(rawLen)));
+    for (size_t i = 0; i < rawLen && i < 16 && dp + 3 < sizeof(_lastDiag); ++i) {
+        dp += static_cast<size_t>(snprintf(_lastDiag + dp, sizeof(_lastDiag) - dp, " %02X", raw[i]));
+    }
+
+    // Skip leading 0x00 glitch bytes before TS.
+    size_t start = 0;
+    while (start < rawLen && raw[start] == 0x00) start++;
+    if (start >= rawLen) return false;
+
+    uint8_t ts = raw[start];
+    if (ts == 0x03) ts = 0x3F; // Inverse-convention TS seen by direct-order UART
+    if (ts != 0x3B && ts != 0x3F) return false;
+
+    _inverse = (ts == 0x3F);
     id.inverseConvention = _inverse;
     id.atr[0] = ts;
     id.atrLen = 1;
-
-    uint8_t b = 0;
-    while (id.atrLen < sizeof(id.atr) && rxByte(b, 80)) {
-        id.atr[id.atrLen++] = b;
+    for (size_t i = start + 1; i < rawLen && id.atrLen < sizeof(id.atr); ++i) {
+        id.atr[id.atrLen++] = decodeByte(raw[i], _inverse);
     }
 
     id.atrValid = (id.atrLen >= 2);
